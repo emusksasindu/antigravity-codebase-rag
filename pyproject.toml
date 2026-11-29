@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antigravity-codebase-rag"
+version = "0.1.0"
+description = "High-speed progressive codebase RAG pipeline for Google Antigravity"
+authors = [{ name = "Sasindu Sandakalum" }]
+dependencies = [
+    "google-antigravity>=0.1.22",
+    "fastembed>=0.9.0",
+    "numpy>=2.0.0",
+    "rank-bm25>=0.2.2",
+    "click>=8.0.0",
+    "pydantic>=2.0.0",
+    "mcp>=2.3.0"
+]
+requires-python = ">=3.10"
+
+[project.scripts]
+agy-rag = "antigravity_rag.cli:cli"
+antigravity-rag-mcp = "antigravity_rag.mcp_server:main"
