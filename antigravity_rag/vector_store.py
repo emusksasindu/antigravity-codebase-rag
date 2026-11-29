@@ -1,7 +1,6 @@
 import json
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
-import numpy as np
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
     import orjson as _orjson
@@ -12,12 +11,14 @@ from .chunker import CodeChunk
 
 
 class VectorStore:
-    """Manages dense vector embeddings, pre-filtered cosine search, and O(1) inverted symbol indices."""
+    """
+    In-Memory AST Chunk & Call-Graph Store (Zero-Vector Architecture).
+    Maintains O(1) inverted indices for symbols, files, and cross-file call edges in RAM.
+    """
 
-    def __init__(self, embedding_dim: int = 384):
+    def __init__(self, embedding_dim: int = 0):
         self.embedding_dim = embedding_dim
         self.chunks: List[CodeChunk] = []
-        self.embeddings: np.ndarray = np.empty((0, embedding_dim), dtype=np.float32)
         self._id_to_index: Dict[str, int] = {}
         self.symbol_to_indices: Dict[str, List[int]] = {}
         self.symbol_lower_to_indices: Dict[str, List[int]] = {}
@@ -49,7 +50,6 @@ class VectorStore:
         idx = self._id_to_index.get(norm_id)
         if idx is not None and 0 <= idx < len(self.chunks):
             return self.chunks[idx]
-        # Fallback: if merged chunk_id like 'file.py:0+1', return the primary chunk
         if "+" in norm_id:
             base_id = norm_id.split("+")[0]
             b_idx = self._id_to_index.get(base_id)
@@ -121,94 +121,84 @@ class VectorStore:
 
         return [self.chunks[i] for i in exact_idx_set], [self.chunks[i] for i in ci_idx_set]
 
-    def add_chunks(self, new_chunks: List[CodeChunk], new_embeddings: np.ndarray):
-        """Appends new chunks and their corresponding normalized vectors."""
-        if not new_chunks or len(new_embeddings) == 0:
+    def add_chunks(self, new_chunks: List[CodeChunk], new_embeddings: Any = None):
+        """Appends new chunks and updates O(1) in-memory graph maps."""
+        if not new_chunks:
             return
-
         if len(self.chunks) == 0:
             self.chunks = list(new_chunks)
-            self.embeddings = new_embeddings.astype(np.float32)
         else:
             self.chunks.extend(new_chunks)
-            self.embeddings = np.vstack([self.embeddings, new_embeddings.astype(np.float32)])
-
         self._rebuild_index_map()
 
     def remove_chunks_for_files(self, file_paths: Set[str]):
-        """Removes all chunks belonging to the given file paths from both metadata and matrix."""
+        """Removes all chunks belonging to the given file paths."""
         if not file_paths or len(self.chunks) == 0:
             return
-
-        keep_indices: List[int] = []
-        keep_chunks: List[CodeChunk] = []
-
-        for idx, chunk in enumerate(self.chunks):
-            if chunk.file_path not in file_paths:
-                keep_indices.append(idx)
-                keep_chunks.append(chunk)
-
+        keep_chunks = [c for c in self.chunks if c.file_path not in file_paths]
         if len(keep_chunks) == len(self.chunks):
-            return  # Nothing removed
-
+            return
         self.chunks = keep_chunks
-        if keep_indices:
-            self.embeddings = self.embeddings[keep_indices]
-        else:
-            self.embeddings = np.empty((0, self.embedding_dim), dtype=np.float32)
-
         self._rebuild_index_map()
 
-    def search(
+    def search_ast_graph(
         self,
-        query_vector: np.ndarray,
-        top_k: int = 5,
+        raw_tokens: List[str],
+        expanded_tokens: List[str],
+        top_k: int = 30,
         filter_fn: Optional[Callable[[CodeChunk], bool]] = None,
     ) -> List[Tuple[CodeChunk, float]]:
         """
-        Executes pre-filtered vector dot product (cosine similarity since vectors are unit-normalized)
-        and returns the top-k ranked chunks with scores.
+        Fast O(1) AST Symbol, Call-Graph, Scope, and File-Path structural candidate retrieval in RAM.
+        Complements BM25 by surfacing chunks whose AST symbols, calls, imports, or file paths match query tokens.
         """
-        if len(self.chunks) == 0 or len(self.embeddings) == 0:
+        if not self.chunks:
             return []
 
-        if filter_fn is not None:
-            valid_indices = [i for i, c in enumerate(self.chunks) if filter_fn(c)]
-            if not valid_indices:
-                return []
-            valid_arr = np.array(valid_indices, dtype=np.int64)
-            sub_embeddings = self.embeddings[valid_arr]
-            scores = np.dot(sub_embeddings, query_vector)
-            k = min(top_k, len(scores))
-            if k == 0:
-                return []
-            top_local = np.argpartition(-scores, k - 1)[:k]
-            sorted_local = top_local[np.argsort(-scores[top_local])]
-            return [(self.chunks[int(valid_arr[idx])], float(scores[idx])) for idx in sorted_local]
+        scores: Dict[int, float] = {}
+        token_set = {t.lower() for t in (raw_tokens + expanded_tokens) if len(t) >= 2}
 
-        # Unfiltered vectorized cosine similarity: shape (N,)
-        scores = np.dot(self.embeddings, query_vector)
-        k = min(top_k, len(scores))
-        if k == 0:
+        # 1. O(1) Exact & Case-Insensitive Symbol Definition hits
+        for tok in token_set:
+            for idx in self.symbol_lower_to_indices.get(tok, []):
+                scores[idx] = scores.get(idx, 0.0) + 3.0
+
+        # 2. Substring symbol, file path, scope, and call-graph hits
+        for idx, chunk in enumerate(self.chunks):
+            if filter_fn is not None and not filter_fn(chunk):
+                scores.pop(idx, None)
+                continue
+            c_score = scores.get(idx, 0.0)
+            fp_low = chunk.file_path.lower()
+            scope_low = chunk.scope.lower()
+            for tok in token_set:
+                if tok in fp_low:
+                    c_score += 1.5
+                if tok in scope_low:
+                    c_score += 1.2
+                for sym in chunk.symbols:
+                    s_low = sym.lower()
+                    if tok != s_low and tok in s_low:
+                        c_score += 1.0
+            if c_score > 0:
+                scores[idx] = c_score
+
+        if not scores:
             return []
 
-        top_indices = np.argpartition(-scores, k - 1)[:k]
-        sorted_top_indices = top_indices[np.argsort(-scores[top_indices])]
-
-        results: List[Tuple[CodeChunk, float]] = []
-        for idx in sorted_top_indices:
-            score = float(scores[idx])
-            results.append((self.chunks[int(idx)], score))
-
-        return results
+        ranked_indices = sorted(scores.keys(), key=lambda i: scores[i], reverse=True)[:top_k]
+        return [(self.chunks[i], scores[i]) for i in ranked_indices]
 
     def save(self, storage_dir: Path):
-        """Atomically saves chunks and vectors to storage directory using orjson when available."""
+        """Atomically saves chunks.json using orjson and removes any legacy vectors.npy file."""
         storage_dir.mkdir(parents=True, exist_ok=True)
-        vec_file = storage_dir / "vectors.npy"
         chunks_file = storage_dir / "chunks.json"
-
-        np.save(vec_file, self.embeddings)
+        legacy_vec_file = storage_dir / "vectors.npy"
+        if legacy_vec_file.exists():
+            try:
+                legacy_vec_file.unlink()
+            except OSError:
+                pass
 
         chunks_data = [chunk.to_dict() for chunk in self.chunks]
         temp_chunks_file = storage_dir / "chunks.json.tmp"
@@ -223,15 +213,19 @@ class VectorStore:
             temp_chunks_file.replace(chunks_file)
 
     def load(self, storage_dir: Path) -> bool:
-        """Loads chunks and vectors from disk using orjson when available. Returns True if successful."""
-        vec_file = storage_dir / "vectors.npy"
+        """Loads chunks.json from disk into RAM and removes any legacy vectors.npy file."""
         chunks_file = storage_dir / "chunks.json"
+        legacy_vec_file = storage_dir / "vectors.npy"
+        if legacy_vec_file.exists():
+            try:
+                legacy_vec_file.unlink()
+            except OSError:
+                pass
 
-        if not vec_file.exists() or not chunks_file.exists():
+        if not chunks_file.exists():
             return False
 
         try:
-            self.embeddings = np.load(vec_file).astype(np.float32)
             if _orjson is not None:
                 with open(chunks_file, "rb") as f:
                     chunks_data = _orjson.loads(f.read())

@@ -280,8 +280,8 @@ class CodebaseRAGPipeline:
                 self._vector_store.save(self._storage_dir)
                 self._save_metadata()
 
-        # 2. Process prioritized added and modified files in incremental checkpointed batches
-        batch_size_files = 25
+        # 2. Process prioritized added and modified files in fast in-memory AST + Call-Graph batches (Zero-Vector CPU/RAM)
+        batch_size_files = 100
 
         for i in range(0, len(files_to_embed), batch_size_files):
             file_slice = files_to_embed[i : i + batch_size_files]
@@ -296,11 +296,9 @@ class CodebaseRAGPipeline:
                 batch_chunks.extend(file_chunks)
 
             if batch_chunks:
-                texts_to_embed = [chunk.embed_text for chunk in batch_chunks]
-                batch_embeddings = self.embedding_provider.embed_texts(texts_to_embed)
-                self._vector_store.add_chunks(batch_chunks, batch_embeddings)
+                self._vector_store.add_chunks(batch_chunks)
 
-            # Checkpoint save progress to disk after every 25 files
+            # Checkpoint save progress to disk
             self._vector_store.save(self._storage_dir)
             self._save_metadata()
 

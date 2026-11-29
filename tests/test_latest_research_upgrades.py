@@ -168,10 +168,10 @@ def test_query_expansion_and_late_interaction_reranker():
 
     q_tokens = ["validate", "user", "jwt", "token"]
     score_strong = HybridSearcher._late_interaction_rerank_score(
-        "validate user jwt token", sig_chunk, q_tokens, cosine_sim=0.75
+        "validate user jwt token", sig_chunk, q_tokens, structural_sim=0.75
     )
     score_weak = HybridSearcher._late_interaction_rerank_score(
-        "validate user jwt token", weak_chunk, q_tokens, cosine_sim=0.60
+        "validate user jwt token", weak_chunk, q_tokens, structural_sim=0.60
     )
     assert score_strong > score_weak * 2.5
 
@@ -312,6 +312,8 @@ def test_xxhash_orjson_persistence_and_sync_cooldown():
 
         pipeline = CodebaseRAGPipeline()
         pipeline.index_codebase(root)
+        assert "Zero-Vector" in pipeline.embedding_provider.active_device
+        assert not (pipeline._resolve_storage_dir(root) / "vectors.npy").exists()
 
         # Reload from disk into a fresh pipeline instance to verify orjson round-trip
         pipeline2 = CodebaseRAGPipeline()

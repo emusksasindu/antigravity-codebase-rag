@@ -1,11 +1,9 @@
 import fnmatch
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
-import numpy as np
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .chunker import CodeChunk
-from .embeddings import EmbeddingProvider
 from .lexical_store import LexicalStore
 from .vector_store import VectorStore
 
@@ -20,7 +18,7 @@ class SearchResult:
     symbols: List[str]
     score: float
     raw_code: str
-    search_type: str = "hybrid"  # "hybrid", "vector", "lexical"
+    search_type: str = "hybrid"
     scope: str = ""
     signatures: List[str] = field(default_factory=list)
 
@@ -42,7 +40,6 @@ class SearchResult:
     def format_numbered_code(self) -> str:
         """Returns the code snippet with 1-indexed line numbers prefixed to each line for direct agent editing."""
         raw_lines = self.raw_code.splitlines()
-        # Strip trailing empty lines while keeping internal blank lines intact
         while raw_lines and not raw_lines[-1].strip():
             raw_lines.pop()
         width = len(str(self.start_line + len(raw_lines)))
@@ -84,15 +81,16 @@ class SearchResult:
 
 class HybridSearcher:
     """
-    Combines Pre-Filtered Dense Vector and BM25 Lexical rankings via Reciprocal Rank Fusion (RRF),
-    enhanced with Query Expansion, Stage-2 Late-Interaction Structural Reranking, and overlapping chunk merging.
+    Zero-Vector Pure CPU/RAM Hybrid Searcher.
+    Combines Pre-Filtered BM25 Sub-Tokenized Lexical Search and O(1) AST Symbol/Call-Graph Structural Search
+    via Reciprocal Rank Fusion (RRF), enhanced with Query Expansion and Stage-2 Late-Interaction Reranking.
     """
 
     def __init__(
         self,
         vector_store: VectorStore,
         lexical_store: LexicalStore,
-        embedding_provider: EmbeddingProvider,
+        embedding_provider: Any = None,
         rrf_k: int = 60,
         enable_reranker: bool = True,
         enable_query_expansion: bool = True,
@@ -113,7 +111,6 @@ class HybridSearcher:
         norm_path = file_path.replace("\\", "/")
         filename = Path(norm_path).name
 
-        # Support comma-separated patterns (e.g. "*.py,*.ts")
         for sub_pat in [p.strip() for p in pat.split(",") if p.strip()]:
             if sub_pat.startswith(".") and "/" not in sub_pat and "*" not in sub_pat:
                 if norm_path.lower().endswith(sub_pat.lower()):
@@ -130,7 +127,7 @@ class HybridSearcher:
     def expand_code_query(query: str) -> str:
         """
         Expands camelCase and snake_case identifiers in a code query into sub-tokens
-        so semantic embeddings and BM25 capture both exact identifiers and constituent words.
+        so BM25 and AST Structural matching capture both exact identifiers and constituent words.
         """
         import re as _re
         raw_tokens = LexicalStore.TOKEN_REGEX.findall(query)
@@ -164,18 +161,16 @@ class HybridSearcher:
         q_lower = query.strip().lower()
         token_set = {t.lower() for t in raw_tokens if len(t) >= 2}
 
-        # 1. Exact or token match against extracted AST/structural symbols
         if chunk.symbols:
             sym_lowers = [s.lower() for s in chunk.symbols]
             for s_low in sym_lowers:
                 if s_low == q_lower:
-                    boost += 0.045  # Direct full query == symbol name
+                    boost += 0.045
                 elif s_low in token_set:
-                    boost += 0.025  # Exact identifier token in query matches symbol
+                    boost += 0.025
                 elif "." in s_low and any(part in token_set for part in s_low.split(".")):
                     boost += 0.015
 
-        # 2. Match against file stem or file path
         file_stem = Path(chunk.file_path).stem.lower()
         file_name = Path(chunk.file_path).name.lower()
         if file_name in q_lower or (len(file_stem) >= 3 and file_stem in token_set):
@@ -188,7 +183,7 @@ class HybridSearcher:
         query: str,
         chunk: CodeChunk,
         expanded_tokens: List[str],
-        cosine_sim: float = 0.0,
+        structural_sim: float = 0.0,
     ) -> float:
         """
         Stage-2 ColBERT-inspired Late-Interaction & Structural Cross-Encoder Reranker.
@@ -217,14 +212,13 @@ class HybridSearcher:
         body_coverage = matched_body / len(unique_q_tokens)
         structural_coverage = matched_sig_or_sym / len(unique_q_tokens)
 
-        # Phrase / contiguous bigram bonus in raw_code or signatures
         q_lower = query.strip().lower()
         phrase_bonus = 0.015 if len(q_lower) >= 4 and q_lower in chunk.raw_code.lower() else 0.0
 
         return (
             0.025 * structural_coverage
             + 0.020 * body_coverage
-            + 0.015 * max(0.0, cosine_sim)
+            + 0.005 * min(3.0, max(0.0, structural_sim))
             + phrase_bonus
         )
 
@@ -311,9 +305,8 @@ class HybridSearcher:
         file_pattern: Optional[str] = None,
     ) -> List[SearchResult]:
         """
-        Executes pre-filtered search in specified mode with Stage-2 Late-Interaction Reranking:
-        - "hybrid": Pre-filtered RRF of dense vectors + BM25 + symbol boost + Stage-2 reranker
-        - "vector": Pre-filtered pure vector/semantic search
+        Executes pure CPU/RAM pre-filtered search with Stage-2 Late-Interaction Structural Reranking:
+        - "hybrid" (default): RRF of BM25 Lexical + AST Symbol/Graph Structural Search + Stage-2 Reranker
         - "symbol" / "lexical": Pre-filtered BM25 keyword/symbol search + exact symbol boost
         """
         raw_query_tokens = LexicalStore.TOKEN_REGEX.findall(query)
@@ -326,27 +319,6 @@ class HybridSearcher:
             if (file_pattern and file_pattern.strip())
             else None
         )
-
-        if mode == "vector":
-            query_vec = self.embedding_provider.embed_query(expanded_query)
-            vec_results = self.vector_store.search(query_vec, top_k=pool_k, filter_fn=filter_fn)
-            filtered = [
-                SearchResult(
-                    chunk_id=c.chunk_id,
-                    file_path=c.file_path,
-                    start_line=c.start_line,
-                    end_line=c.end_line,
-                    language=c.language,
-                    symbols=c.symbols,
-                    score=score,
-                    raw_code=c.raw_code,
-                    search_type="vector",
-                    scope=c.scope,
-                    signatures=c.signatures,
-                )
-                for c, score in vec_results
-            ]
-            return self._deduplicate_and_merge_results(filtered, top_k=top_k)
 
         if mode in ("symbol", "lexical"):
             lex_results = self.lexical_store.search(expanded_query, top_k=pool_k, filter_fn=filter_fn)
@@ -371,26 +343,30 @@ class HybridSearcher:
             scored_lex.sort(key=lambda r: r.score, reverse=True)
             return self._deduplicate_and_merge_results(scored_lex, top_k=top_k)
 
-        # Stage 1: Pre-filtered Hybrid Candidate Retrieval (Dense Vector + BM25 Lexical + O(1) Exact Symbol Hits)
-        query_vec = self.embedding_provider.embed_query(expanded_query)
-        vec_hits = self.vector_store.search(query_vec, top_k=pool_k, filter_fn=filter_fn)
+        # Stage 1: Pre-filtered Hybrid Candidate Retrieval (BM25 Lexical + AST Symbol/Graph Structural Store)
         lex_hits = self.lexical_store.search(expanded_query, top_k=pool_k, filter_fn=filter_fn)
+        ast_hits = self.vector_store.search_ast_graph(
+            raw_tokens=raw_query_tokens,
+            expanded_tokens=expanded_tokens,
+            top_k=pool_k,
+            filter_fn=filter_fn,
+        )
 
         rrf_scores: Dict[str, float] = {}
-        cosine_map: Dict[str, float] = {}
+        struct_map: Dict[str, float] = {}
         chunks_map: Dict[str, CodeChunk] = {}
-
-        for vec_rank, (chunk, sim_score) in enumerate(vec_hits):
-            cid = chunk.chunk_id
-            chunks_map[cid] = chunk
-            cosine_map[cid] = sim_score
-            score = dense_weight / (self.rrf_k + vec_rank + 1)
-            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + score
 
         for lex_rank, (chunk, _) in enumerate(lex_hits):
             cid = chunk.chunk_id
             chunks_map[cid] = chunk
             score = lexical_weight / (self.rrf_k + lex_rank + 1)
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + score
+
+        for ast_rank, (chunk, ast_score) in enumerate(ast_hits):
+            cid = chunk.chunk_id
+            chunks_map[cid] = chunk
+            struct_map[cid] = ast_score
+            score = dense_weight / (self.rrf_k + ast_rank + 1)
             rrf_scores[cid] = rrf_scores.get(cid, 0.0) + score
 
         # Stage 2: Symbol/Path Boosting + Late-Interaction Structural Cross-Scoring Reranker
@@ -401,7 +377,7 @@ class HybridSearcher:
                     query=query,
                     chunk=chunk,
                     expanded_tokens=expanded_tokens,
-                    cosine_sim=cosine_map.get(cid, 0.0),
+                    structural_sim=struct_map.get(cid, 0.0),
                 )
             rrf_scores[cid] += boost
 
@@ -427,4 +403,3 @@ class HybridSearcher:
             )
 
         return self._deduplicate_and_merge_results(candidates, top_k=top_k)
-

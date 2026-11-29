@@ -8,15 +8,26 @@ from .chunker import CodeChunk
 from .vector_store import VectorStore
 
 
-# Common ORM, Database, HTTP, Cache, and Filesystem I/O sink method/function names
+# Unconditional ORM, Database, HTTP, Cache, and Filesystem I/O sink method/function names
 IO_SINKS: Set[str] = {
-    "execute", "executemany", "scalar", "scalars", "query", "get", "filter", "filter_by",
-    "all", "first", "one", "one_or_none", "count", "exists", "commit", "flush", "rollback",
-    "save", "create", "bulk_create", "update", "bulk_update", "delete", "fetch", "fetchall",
-    "fetchone", "post", "put", "patch", "request", "urlopen", "hget", "hset", "mget",
-    "find", "find_one", "insert_one", "insert_many", "update_one", "update_many",
-    "delete_one", "delete_many", "aggregate", "select", "insert", "raw",
+    "execute", "executemany", "scalar", "scalars", "query", "filter_by",
+    "one_or_none", "commit", "flush", "rollback",
+    "bulk_create", "bulk_update", "fetchall", "fetchone", "urlopen", "hget", "hset", "mget",
+    "find_one", "insert_one", "insert_many", "update_one", "update_many",
+    "delete_one", "delete_many", "aggregate", "select",
     "read_text", "write_text", "read_bytes", "write_bytes",
+}
+
+# Methods that are I/O only when called on an I/O receiver (db, session, client, requests, objects, redis, etc.)
+QUALIFIED_IO_METHODS: Set[str] = {
+    "get", "post", "put", "patch", "delete", "request", "fetch",
+    "filter", "all", "first", "one", "count", "exists", "save", "create", "update", "find", "insert", "raw",
+}
+
+IO_RECEIVER_PREFIXES: Set[str] = {
+    "db", "session", "cursor", "conn", "connection", "client", "http", "https",
+    "requests", "httpx", "aiohttp", "urllib", "redis", "cache", "repo", "repository",
+    "objects", "model", "table", "collection", "store", "api", "supabase", "prisma",
 }
 
 
@@ -155,9 +166,11 @@ class BranchInspector:
             return call_name, None
         # Receiver-qualified heuristic (e.g. cursor.execute, session.query, client.get, repo.save)
         if "." in call_name:
-            prefix = call_name.split(".")[0].lower()
-            if prefix in ("db", "session", "cursor", "conn", "client", "http", "requests", " httpx", "redis", "cache", "repo"):
+            parts = [p.lower() for p in call_name.split(".")[:-1]]
+            if short_sym in QUALIFIED_IO_METHODS and any(p in IO_RECEIVER_PREFIXES for p in parts):
                 return call_name, None
+        elif short_sym in ("fetch", "request"):
+            return call_name, None
 
         if depth >= 3 or vector_store is None or len(vector_store) == 0:
             return None, None
@@ -173,7 +186,7 @@ class BranchInspector:
             # Check raw_code of target chunk for receiver-qualified I/O calls like db.execute / session.query first
             for m in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", t_chunk.raw_code):
                 obj_name, meth_name = m.group(1), m.group(2)
-                if meth_name in IO_SINKS:
+                if meth_name in IO_SINKS or (meth_name in QUALIFIED_IO_METHODS and obj_name.lower() in IO_RECEIVER_PREFIXES):
                     return f"{call_name} -> {obj_name}.{meth_name} ({t_chunk.file_path}:L{t_chunk.start_line})", t_chunk
             # Fallback to direct calls list inside the target chunk
             for callee in getattr(t_chunk, "calls", []):
