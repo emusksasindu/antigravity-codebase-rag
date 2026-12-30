@@ -6,6 +6,8 @@ use crate::graph_store::GraphStore;
 use crate::hybrid::HybridSearcher;
 use crate::lexical::LexicalStore;
 use crate::models::{CodeChunk, FileState, IndexSummary, SearchResult};
+use crate::quality;
+use crate::sca;
 use crate::semantic::SemanticStore;
 use crate::tracker::ProgressiveTracker;
 use crate::watcher::RepoWatcher;
@@ -1093,7 +1095,7 @@ impl CodebaseRagPipeline {
         };
 
         Ok(format!(
-            "Codebase RAG Status for `{}`:\n- Status: {}\n- Engine: Rust v3.0 (tree-sitter AST + BM25 + Call-Graph + 128d Semantic)\n- Semantic Layer: {}\n- Cache Format: bincode (`chunks.bin`)\n- Git State: {}\n- Sync Mode: {}\n- Total Source Files: {}\n- Indexed Files in DB: {}\n- Total Chunks: {}\n- Pending Changes -> Added: {}, Modified: {}, Deleted: {}\n- Storage Location: `{}`",
+            "Codebase RAG Status for `{}`:\n- Status: {}\n- Engine: Rust v3.1 (tree-sitter AST + BM25 + Call-Graph + Model2Vec + Quality/SCA)\n- Semantic Layer: {}\n- Cache Format: bincode (`chunks.bin`)\n- Git State: {}\n- Sync Mode: {}\n- Total Source Files: {}\n- Indexed Files in DB: {}\n- Total Chunks: {}\n- Pending Changes -> Added: {}, Modified: {}, Deleted: {}\n- Storage Location: `{}`",
             codebase_dir.display(),
             status_label,
             self.semantic.mode_label(),
@@ -1106,6 +1108,106 @@ impl CodebaseRagPipeline {
             report.modified.len(),
             report.deleted.len(),
             storage_dir.display()
+        ))
+    }
+
+    pub fn quality_gate(
+        &mut self,
+        codebase_dir: &Path,
+        file_pattern: Option<&str>,
+        max_complexity: usize,
+    ) -> anyhow::Result<String> {
+        self.ensure_ready_and_synced(codebase_dir)?;
+        let (effective_pat, changed_set) = if file_pattern
+            .map(|p| p.trim().eq_ignore_ascii_case("@changed"))
+            .unwrap_or(false)
+        {
+            (None, GitHeadState::changed_files(codebase_dir))
+        } else {
+            (file_pattern, None)
+        };
+
+        let filtered: Vec<&CodeChunk> = self
+            .graph
+            .chunks
+            .iter()
+            .filter(|c| {
+                if let Some(ref changed) = changed_set {
+                    if !changed.contains(&c.file_path.replace('\\', "/")) {
+                        return false;
+                    }
+                }
+                HybridSearcher::matches_file_pattern(&c.file_path, effective_pat)
+            })
+            .collect();
+
+        Ok(quality::run_quality_gate(
+            &filtered,
+            max_complexity,
+            self.config.inline_char_budget,
+        ))
+    }
+
+    pub fn duplication_audit(
+        &mut self,
+        codebase_dir: &Path,
+        file_pattern: Option<&str>,
+        min_lines: usize,
+    ) -> anyhow::Result<String> {
+        self.ensure_ready_and_synced(codebase_dir)?;
+        let resolved = codebase_dir
+            .canonicalize()
+            .unwrap_or_else(|_| codebase_dir.to_path_buf());
+        let files: Vec<String> = self
+            .file_states
+            .keys()
+            .filter(|f| HybridSearcher::matches_file_pattern(f, file_pattern))
+            .cloned()
+            .collect();
+        Ok(quality::run_duplication_audit(
+            &resolved,
+            &files,
+            min_lines,
+            self.config.inline_char_budget,
+        ))
+    }
+
+    pub fn hotspots_audit(
+        &mut self,
+        codebase_dir: &Path,
+        file_pattern: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.ensure_ready_and_synced(codebase_dir)?;
+        let resolved = codebase_dir
+            .canonicalize()
+            .unwrap_or_else(|_| codebase_dir.to_path_buf());
+        let files: Vec<String> = self
+            .file_states
+            .keys()
+            .filter(|f| HybridSearcher::matches_file_pattern(f, file_pattern))
+            .cloned()
+            .collect();
+        Ok(quality::run_hotspots_audit(
+            &resolved,
+            &self.graph,
+            &files,
+            self.config.inline_char_budget,
+        ))
+    }
+
+    pub fn dependency_audit(
+        &mut self,
+        codebase_dir: &Path,
+        force_refresh: bool,
+    ) -> anyhow::Result<String> {
+        let resolved = codebase_dir
+            .canonicalize()
+            .unwrap_or_else(|_| codebase_dir.to_path_buf());
+        let storage_dir = self.config.resolve_storage_dir(&resolved)?;
+        Ok(sca::run_dependency_audit(
+            &resolved,
+            &storage_dir,
+            force_refresh,
         ))
     }
 }

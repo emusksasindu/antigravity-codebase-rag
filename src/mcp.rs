@@ -179,6 +179,52 @@ fn tool_definitions() -> Value {
                     "background": { "type": "boolean", "default": true }
                 }
             }
+        },
+        {
+            "name": "codebase_rag_quality_gate",
+            "description": "Runs SonarQube-style Cognitive Complexity, SAST Security Hotspots, Hardcoded Secret Scanner, and PASS/FAIL Quality Gate offline in milliseconds. Supports file_pattern='@changed'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "codebase_path": { "type": "string", "default": "" },
+                    "file_pattern": { "type": "string", "default": "" },
+                    "max_complexity": { "type": "integer", "default": 15 }
+                }
+            }
+        },
+        {
+            "name": "codebase_rag_duplication",
+            "description": "Runs SonarQube CPD-style cross-file Copy-Paste Duplication detector using xxh3 rolling hashes, returning exact Duplication % and duplicate block ranges.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "codebase_path": { "type": "string", "default": "" },
+                    "file_pattern": { "type": "string", "default": "" },
+                    "min_lines": { "type": "integer", "default": 6 }
+                }
+            }
+        },
+        {
+            "name": "codebase_rag_hotspots",
+            "description": "Runs CodeScene-style Git Churn x Cognitive Complexity hotspots, Dead Code / unused symbol audit, and Circular File Dependency detection (works on non-Git local projects too).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "codebase_path": { "type": "string", "default": "" },
+                    "file_pattern": { "type": "string", "default": "" }
+                }
+            }
+        },
+        {
+            "name": "codebase_rag_dependency_audit",
+            "description": "Scans Cargo.lock, package-lock.json, requirements.txt, and go.mod against the free Google OSV.dev batch CVE API with 1-hour local caching (<5ms repeat calls).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "codebase_path": { "type": "string", "default": "" },
+                    "force_refresh": { "type": "boolean", "default": false }
+                }
+            }
         }
     ])
 }
@@ -468,6 +514,58 @@ fn dispatch_tool(
                 }
             }
             base
+        }
+        "codebase_rag_quality_gate" => {
+            let pat = args.get("file_pattern").and_then(|v| v.as_str());
+            let max_cc = args
+                .get("max_complexity")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15) as usize;
+            let mut pipe = match pipeline.lock() {
+                Ok(p) => p,
+                Err(e) => return format!("Lock error: {}", e),
+            };
+            match pipe.quality_gate(&target, pat, max_cc) {
+                Ok(s) => s,
+                Err(e) => format!("Quality gate error: {}", e),
+            }
+        }
+        "codebase_rag_duplication" => {
+            let pat = args.get("file_pattern").and_then(|v| v.as_str());
+            let min_lines = args.get("min_lines").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+            let mut pipe = match pipeline.lock() {
+                Ok(p) => p,
+                Err(e) => return format!("Lock error: {}", e),
+            };
+            match pipe.duplication_audit(&target, pat, min_lines) {
+                Ok(s) => s,
+                Err(e) => format!("Duplication audit error: {}", e),
+            }
+        }
+        "codebase_rag_hotspots" => {
+            let pat = args.get("file_pattern").and_then(|v| v.as_str());
+            let mut pipe = match pipeline.lock() {
+                Ok(p) => p,
+                Err(e) => return format!("Lock error: {}", e),
+            };
+            match pipe.hotspots_audit(&target, pat) {
+                Ok(s) => s,
+                Err(e) => format!("Hotspots audit error: {}", e),
+            }
+        }
+        "codebase_rag_dependency_audit" => {
+            let force = args
+                .get("force_refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut pipe = match pipeline.lock() {
+                Ok(p) => p,
+                Err(e) => return format!("Lock error: {}", e),
+            };
+            match pipe.dependency_audit(&target, force) {
+                Ok(s) => s,
+                Err(e) => format!("Dependency audit error: {}", e),
+            }
         }
         _ => format!("Unknown tool: {}", name),
     }

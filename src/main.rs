@@ -8,6 +8,8 @@ mod lexical;
 mod mcp;
 mod models;
 mod pipeline;
+mod quality;
+mod sca;
 mod semantic;
 mod tracker;
 mod watcher;
@@ -82,6 +84,38 @@ enum Commands {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+    /// Run SonarQube-style Quality & Security Gate (Cognitive Complexity + SAST + Secrets)
+    Quality {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(short = 'f', long)]
+        file_pattern: Option<String>,
+        #[arg(long, default_value_t = 15)]
+        max_complexity: usize,
+    },
+    /// Run SonarQube CPD-style Code Duplication detector
+    Duplication {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(short = 'f', long)]
+        file_pattern: Option<String>,
+        #[arg(long, default_value_t = 6)]
+        min_lines: usize,
+    },
+    /// Run CodeScene-style Hotspots, Dead Code, and Circular Dependency audit
+    Hotspots {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(short = 'f', long)]
+        file_pattern: Option<String>,
+    },
+    /// Run free Google OSV.dev CVE Dependency Vulnerability Audit
+    AuditDeps {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        force_refresh: bool,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -144,6 +178,41 @@ fn main() -> anyhow::Result<()> {
         Commands::Status { path } => {
             let mut pipe = CodebaseRagPipeline::default();
             let out = pipe.status(&path)?;
+            println!("{}", out);
+            Ok(())
+        }
+        Commands::Quality {
+            path,
+            file_pattern,
+            max_complexity,
+        } => {
+            let mut pipe = CodebaseRagPipeline::default();
+            let out = pipe.quality_gate(&path, file_pattern.as_deref(), max_complexity)?;
+            println!("{}", out);
+            Ok(())
+        }
+        Commands::Duplication {
+            path,
+            file_pattern,
+            min_lines,
+        } => {
+            let mut pipe = CodebaseRagPipeline::default();
+            let out = pipe.duplication_audit(&path, file_pattern.as_deref(), min_lines)?;
+            println!("{}", out);
+            Ok(())
+        }
+        Commands::Hotspots { path, file_pattern } => {
+            let mut pipe = CodebaseRagPipeline::default();
+            let out = pipe.hotspots_audit(&path, file_pattern.as_deref())?;
+            println!("{}", out);
+            Ok(())
+        }
+        Commands::AuditDeps {
+            path,
+            force_refresh,
+        } => {
+            let mut pipe = CodebaseRagPipeline::default();
+            let out = pipe.dependency_audit(&path, force_refresh)?;
             println!("{}", out);
             Ok(())
         }
@@ -576,6 +645,66 @@ def handle_request(token: str):
         assert!(out.contains("Stack-Trace / Compiler-Error Root-Cause Resolver"));
         assert!(out.contains("validate_total"));
         assert!(out.contains("process_order"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_quality_gate_duplication_hotspots_and_dep_parsing() {
+        let tmp = std::env::temp_dir().join(format!("ag_rag_qual_{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("ag_rag_qual_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let dup_block = "    total = 0\n    for x in items:\n        if x > 0:\n            total += x * 2\n        else:\n            total -= 1\n    return total\n";
+        std::fs::write(
+            tmp.join("service_a.py"),
+            format!(
+                "def calc_a(items):\n{}\ndef bad_sql(db, user):\n    secret_key = \"super_secret_12345\"\n    return db.execute(f\"SELECT * FROM users WHERE name={{user}}\")\n",
+                dup_block
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("service_b.py"),
+            format!("def calc_b(items):\n{}\n", dup_block),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("requirements.txt"),
+            "requests==2.31.0\nflask==3.0.0\n",
+        )
+        .unwrap();
+
+        let cfg = RagConfig {
+            global_cache_dir: cache_dir.clone(),
+            ..Default::default()
+        };
+        let mut pipe = CodebaseRagPipeline::new(cfg);
+        pipe.index_codebase(&tmp, true, None, None).unwrap();
+
+        // 1. Quality gate catches hardcoded secret + SQLi
+        let q = pipe.quality_gate(&tmp, None, 15).unwrap();
+        assert!(q.contains("FAILED"));
+        assert!(q.contains("SQL Injection"));
+        assert!(q.contains("Hardcoded Password/Secret"));
+
+        // 2. Duplication detector catches shared 7-line block across service_a.py & service_b.py
+        let d = pipe.duplication_audit(&tmp, None, 6).unwrap();
+        assert!(d.contains("service_a.py"));
+        assert!(d.contains("service_b.py"));
+
+        // 3. Hotspots works cleanly on non-Git local project
+        let h = pipe.hotspots_audit(&tmp, None).unwrap();
+        assert!(h.contains("Non-Git Local Project"));
+
+        // 4. Dependency parser extracts PyPI packages from requirements.txt
+        let deps = crate::sca::collect_dependencies(&tmp);
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].ecosystem, "PyPI");
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&cache_dir);

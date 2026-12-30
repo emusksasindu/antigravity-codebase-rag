@@ -1,8 +1,8 @@
 [package]
 name = "antigravity-codebase-rag"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
-description = "Ultra-fast Pure-Rust AST (tree-sitter) + BM25 + Call-Graph + Static Semantic (Model2Vec) Codebase RAG MCP Server"
+description = "Ultra-fast Pure-Rust AST (tree-sitter) + BM25 + Call-Graph + Model2Vec Semantic + SonarQube Quality/Security/Duplication/Hotspots + OSV.dev CVE Audit MCP Server"
 license = "MIT"
 
 [[bin]]
@@ -27,6 +27,7 @@ tree-sitter-go = "0.23"
 tree-sitter-python = "0.23"
 tree-sitter-rust = "0.23"
 tree-sitter-typescript = "0.23"
+ureq = { version = "2.12", features = ["json"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [profile.release]
