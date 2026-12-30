@@ -9,6 +9,7 @@ use crate::models::{CodeChunk, FileState, IndexSummary, SearchResult};
 use crate::quality;
 use crate::sca;
 use crate::semantic::SemanticStore;
+use crate::taint;
 use crate::tracker::ProgressiveTracker;
 use crate::watcher::RepoWatcher;
 use rayon::prelude::*;
@@ -1218,6 +1219,42 @@ impl CodebaseRagPipeline {
             &resolved,
             &storage_dir,
             force_refresh,
+        ))
+    }
+
+    pub fn taint_audit(
+        &mut self,
+        codebase_dir: &Path,
+        file_pattern: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.ensure_ready_and_synced(codebase_dir)?;
+        let (effective_pat, changed_set) = if file_pattern
+            .map(|p| p.trim().eq_ignore_ascii_case("@changed"))
+            .unwrap_or(false)
+        {
+            (None, GitHeadState::changed_files(codebase_dir))
+        } else {
+            (file_pattern, None)
+        };
+
+        let filtered: Vec<&CodeChunk> = self
+            .graph
+            .chunks
+            .iter()
+            .filter(|c| {
+                if let Some(ref changed) = changed_set {
+                    if !changed.contains(&c.file_path.replace('\\', "/")) {
+                        return false;
+                    }
+                }
+                HybridSearcher::matches_file_pattern(&c.file_path, effective_pat)
+            })
+            .collect();
+
+        Ok(taint::run_taint_audit(
+            &filtered,
+            &self.graph,
+            self.config.inline_char_budget,
         ))
     }
 }

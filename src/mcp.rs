@@ -225,6 +225,17 @@ fn tool_definitions() -> Value {
                     "force_refresh": { "type": "boolean", "default": false }
                 }
             }
+        },
+        {
+            "name": "codebase_rag_taint_audit",
+            "description": "Runs SonarQube Enterprise-style Cross-File Taint & Data-Flow Analysis (HTTP/CLI sources -> up to 4-hop inter-procedural call chains -> SQLi/CMDi/SSRF/Path-Traversal/XSS/Deser sinks, with sanitizer and parameterized-SQL guards). Supports file_pattern='@changed'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "codebase_path": { "type": "string", "default": "" },
+                    "file_pattern": { "type": "string", "default": "" }
+                }
+            }
         }
     ])
 }
@@ -565,6 +576,17 @@ fn dispatch_tool(
             match pipe.dependency_audit(&target, force) {
                 Ok(s) => s,
                 Err(e) => format!("Dependency audit error: {}", e),
+            }
+        }
+        "codebase_rag_taint_audit" => {
+            let pat = args.get("file_pattern").and_then(|v| v.as_str());
+            let mut pipe = match pipeline.lock() {
+                Ok(p) => p,
+                Err(e) => return format!("Lock error: {}", e),
+            };
+            match pipe.taint_audit(&target, pat) {
+                Ok(s) => s,
+                Err(e) => format!("Taint audit error: {}", e),
             }
         }
         _ => format!("Unknown tool: {}", name),

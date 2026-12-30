@@ -11,6 +11,7 @@ mod pipeline;
 mod quality;
 mod sca;
 mod semantic;
+mod taint;
 mod tracker;
 mod watcher;
 
@@ -116,6 +117,13 @@ enum Commands {
         #[arg(long)]
         force_refresh: bool,
     },
+    /// Run SonarQube Enterprise-style Cross-File Taint & Data-Flow Analysis
+    Taint {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(short = 'f', long)]
+        file_pattern: Option<String>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -213,6 +221,12 @@ fn main() -> anyhow::Result<()> {
         } => {
             let mut pipe = CodebaseRagPipeline::default();
             let out = pipe.dependency_audit(&path, force_refresh)?;
+            println!("{}", out);
+            Ok(())
+        }
+        Commands::Taint { path, file_pattern } => {
+            let mut pipe = CodebaseRagPipeline::default();
+            let out = pipe.taint_audit(&path, file_pattern.as_deref())?;
             println!("{}", out);
             Ok(())
         }
@@ -705,6 +719,88 @@ def handle_request(token: str):
         let deps = crate::sca::collect_dependencies(&tmp);
         assert_eq!(deps.len(), 2);
         assert_eq!(deps[0].ecosystem, "PyPI");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_cross_file_taint_analysis_catches_3_hop_sqli_and_respects_sanitizers() {
+        let tmp = std::env::temp_dir().join(format!("ag_rag_taint_{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("ag_rag_taint_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Hop 1: HTTP entrypoint receives untrusted `request.GET['user']`
+        std::fs::write(
+            tmp.join("views.py"),
+            r#"
+from service import load_profile, load_safe_profile
+
+def user_view(request):
+    raw_user = request.GET.get("user")
+    return load_profile(raw_user)
+
+def safe_user_view(request):
+    safe_id = int(request.GET.get("id"))
+    return load_safe_profile(safe_id)
+"#,
+        )
+        .unwrap();
+
+        // Hop 2: Service passes untrusted param into repo
+        std::fs::write(
+            tmp.join("service.py"),
+            r#"
+from repo import run_unsafe_sql, run_param_sql
+
+def load_profile(username):
+    return run_unsafe_sql(username)
+
+def load_safe_profile(uid):
+    return run_param_sql(uid)
+"#,
+        )
+        .unwrap();
+
+        // Hop 3: Repo executes f-string SQL (VULNERABLE) vs parameterized SQL (SAFE)
+        std::fs::write(
+            tmp.join("repo.py"),
+            r#"
+def run_unsafe_sql(target_name):
+    return cursor.execute(f"SELECT * FROM users WHERE name = '{target_name}'")
+
+def run_param_sql(uid):
+    return cursor.execute("SELECT * FROM users WHERE id = %s", (uid,))
+"#,
+        )
+        .unwrap();
+
+        let cfg = RagConfig {
+            global_cache_dir: cache_dir.clone(),
+            ..Default::default()
+        };
+        let mut pipe = CodebaseRagPipeline::new(cfg);
+        pipe.index_codebase(&tmp, true, None, None).unwrap();
+
+        let report = pipe.taint_audit(&tmp, None).unwrap();
+        assert!(
+            report.contains("SQL Injection (SQLI)"),
+            "Expected 3-hop SQLI taint flow, got:\n{}",
+            report
+        );
+        assert!(
+            report.contains("3 hops"),
+            "Expected 3-hop chain:\n{}",
+            report
+        );
+        assert!(report.contains("views.py"));
+        assert!(report.contains("service.py"));
+        assert!(report.contains("repo.py"));
+        // Parameterized + int()-sanitized flow must NOT be flagged
+        assert!(!report.contains("run_param_sql"));
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&cache_dir);
