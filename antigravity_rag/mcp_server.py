@@ -248,14 +248,15 @@ def codebase_rag_search(
     High-speed AST-aware vector and semantic code search across the codebase (< 5500 chars inline).
     Automatically detects and progressively syncs any modified files before searching.
     Supports:
-    - Standard & natural language queries
+    - Standard & natural language queries (with automatic Call-Graph Path Confirmation & Bridge Re-Seeding)
     - Batch queries separated by '||' (e.g. 'AuthService || token_refresh')
     - Direct in-memory chunk jump: 'chunk:<chunk_id>' (e.g. 'chunk:antigravity_rag/pipeline.py:2')
-    - 1-Hop Call-Graph ego-network jump: 'graph:<SymbolName>'
+    - Intent-pruned 1-Hop Call-Graph ego-network jump: 'graph:<SymbolName> [@intent=...] [@dir=calls|callers|both]'
+    - Parse-Don't-Execute Planned Single-Hop Traversal: 'plan:<SymA -> SymB -> SymC> [@intent=...] [@dir=calls|callers|both]'
     - Cursor pagination: '<query> @page:2'
 
     Args:
-        query: Search query, '||' batch queries, 'chunk:<id>', 'graph:<symbol>', or '<query> @page:2'.
+        query: Search query, '||' batch queries, 'chunk:<id>', 'graph:<symbol>', 'plan:<A -> B -> C>', or '<query> @page:2'.
         codebase_path: Codebase root directory. Defaults to current working directory.
         top_k: Number of relevant code snippets to return (default 6).
         search_mode: Search strategy ('hybrid', 'vector', 'symbol').

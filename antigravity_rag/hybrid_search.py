@@ -21,9 +21,11 @@ class SearchResult:
     search_type: str = "hybrid"
     scope: str = ""
     signatures: List[str] = field(default_factory=list)
+    path_tier: str = ""
+    path_reason: str = ""
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "chunk_id": self.chunk_id,
             "file_path": self.file_path,
             "start_line": self.start_line,
@@ -36,6 +38,11 @@ class SearchResult:
             "scope": self.scope,
             "signatures": self.signatures,
         }
+        if self.path_tier:
+            data["path_tier"] = self.path_tier
+        if self.path_reason:
+            data["path_reason"] = self.path_reason
+        return data
 
     def format_numbered_code(self) -> str:
         """Returns the code snippet with 1-indexed line numbers prefixed to each line for direct agent editing."""
@@ -64,15 +71,22 @@ class SearchResult:
 
         scope_text = f" | Scope: `{self.scope}`" if self.scope else ""
         sym_text = f" | Symbols: `{', '.join(self.symbols)}`" if self.symbols else ""
+        tier_badge = ""
+        if self.path_tier == "confirmed":
+            tier_badge = " [CONFIRMED PATH]"
+        elif self.path_tier == "bridge":
+            tier_badge = " [BRIDGE]"
+        elif self.path_tier == "top_up":
+            tier_badge = " [TOP-UP]"
 
         if compact:
             sig_preview = f"\n  - Signatures: `{'; '.join(self.signatures[:3])}`" if self.signatures else ""
-            return f"### {link}{scope_text}{sym_text} [Score: {self.score:.4f}]{sig_preview}\n"
+            return f"### {link}{scope_text}{sym_text} [Score: {self.score:.4f}]{tier_badge}{sig_preview}\n"
 
         code_body = self.format_numbered_code() if include_line_numbers else self.raw_code.strip()
 
         return (
-            f"### {link}{scope_text}{sym_text} [Score: {self.score:.4f}]\n"
+            f"### {link}{scope_text}{sym_text} [Score: {self.score:.4f}]{tier_badge}\n"
             f"```{self.language}\n"
             f"{code_body}\n"
             f"```\n"
@@ -254,6 +268,14 @@ class HybridSearcher:
         if second.scope and second.scope != first.scope:
             merged_scope = f"{first.scope}; {second.scope}" if first.scope else second.scope
 
+        tier_priority = {"confirmed": 3, "bridge": 2, "top_up": 1, "": 0}
+        merged_tier = (
+            first.path_tier
+            if tier_priority.get(first.path_tier, 0) >= tier_priority.get(second.path_tier, 0)
+            else second.path_tier
+        )
+        merged_reason = first.path_reason or second.path_reason
+
         return SearchResult(
             chunk_id=f"{first.chunk_id}+{second.chunk_id.split(':')[-1]}",
             file_path=first.file_path,
@@ -266,6 +288,8 @@ class HybridSearcher:
             search_type=first.search_type,
             scope=merged_scope,
             signatures=merged_sigs,
+            path_tier=merged_tier,
+            path_reason=merged_reason,
         )
 
     @classmethod
@@ -295,6 +319,122 @@ class HybridSearcher:
         merged_list.sort(key=lambda r: r.score, reverse=True)
         return merged_list[:top_k]
 
+    def _apply_path_confirmation_and_bridging(
+        self,
+        candidates: List[SearchResult],
+        chunks_map: Dict[str, CodeChunk],
+        top_k: int,
+        filter_fn: Optional[Any] = None,
+    ) -> List[SearchResult]:
+        """
+        Applies Call-Graph Path Confirmation (Confirmed vs. Top-Up Context Tiering) and
+        Interleaved Bridge Re-Seeding across invisible boundaries (API routes, event keys).
+        """
+        if len(candidates) < 2 or top_k <= 0 or len(self.vector_store) == 0:
+            return candidates
+
+        seed_window = min(len(candidates), max(top_k + 2, 8))
+        seed_chunks: List[CodeChunk] = [
+            chunks_map[r.chunk_id]
+            for r in candidates[:seed_window]
+            if r.chunk_id in chunks_map
+        ]
+        if len(seed_chunks) < 2:
+            return candidates
+
+        confirmed_reasons, ast_bridges = self.vector_store.find_confirmed_call_paths(
+            seed_chunks, max_hops=2, max_bridges=2
+        )
+
+        existing_ids: Set[str] = {r.chunk_id for r in candidates}
+        top_score = candidates[0].score if candidates else 1.0
+        injected_bridges: List[SearchResult] = []
+
+        if confirmed_reasons or ast_bridges:
+            for res in candidates:
+                if res.chunk_id in confirmed_reasons:
+                    res.path_tier = "confirmed"
+                    res.path_reason = confirmed_reasons[res.chunk_id]
+                    res.score += 0.015
+                else:
+                    res.path_tier = "top_up"
+
+            for reason, b_chunk in ast_bridges:
+                if b_chunk.chunk_id in existing_ids:
+                    continue
+                if filter_fn is not None and not filter_fn(b_chunk):
+                    continue
+                existing_ids.add(b_chunk.chunk_id)
+                injected_bridges.append(
+                    SearchResult(
+                        chunk_id=b_chunk.chunk_id,
+                        file_path=b_chunk.file_path,
+                        start_line=b_chunk.start_line,
+                        end_line=b_chunk.end_line,
+                        language=b_chunk.language,
+                        symbols=b_chunk.symbols,
+                        score=round(max(0.001, top_score * 0.90), 4),
+                        raw_code=b_chunk.raw_code,
+                        search_type="hybrid_bridge",
+                        scope=b_chunk.scope,
+                        signatures=b_chunk.signatures,
+                        path_tier="bridge",
+                        path_reason=reason,
+                    )
+                )
+        else:
+            # Interleaved Bridge Re-Seeding for invisible cross-boundary edges (routes, event keys)
+            bridge_tokens = self.vector_store.extract_bridge_tokens(seed_chunks[:2], max_tokens=3)
+            if bridge_tokens:
+                bridge_query = " ".join(bridge_tokens)
+                reseed_hits = self.lexical_store.search(bridge_query, top_k=4, filter_fn=filter_fn)
+                top_seed_ids = {sc.chunk_id for sc in seed_chunks[:2]}
+                for b_chunk, _ in reseed_hits:
+                    if b_chunk.chunk_id in top_seed_ids:
+                        continue
+                    matched_tok = next(
+                        (tok for tok in bridge_tokens if tok in b_chunk.raw_code),
+                        None,
+                    )
+                    if not matched_tok:
+                        continue
+                    if b_chunk.chunk_id in existing_ids:
+                        for res in candidates:
+                            if res.chunk_id == b_chunk.chunk_id:
+                                res.path_tier = "bridge"
+                                res.path_reason = f"bridge:{matched_tok}"
+                                res.score += 0.012
+                                break
+                    else:
+                        existing_ids.add(b_chunk.chunk_id)
+                        injected_bridges.append(
+                            SearchResult(
+                                chunk_id=b_chunk.chunk_id,
+                                file_path=b_chunk.file_path,
+                                start_line=b_chunk.start_line,
+                                end_line=b_chunk.end_line,
+                                language=b_chunk.language,
+                                symbols=b_chunk.symbols,
+                                score=round(max(0.001, top_score * 0.88), 4),
+                                raw_code=b_chunk.raw_code,
+                                search_type="hybrid_bridge",
+                                scope=b_chunk.scope,
+                                signatures=b_chunk.signatures,
+                                path_tier="bridge",
+                                path_reason=f"bridge:{matched_tok}",
+                            )
+                        )
+                    if len(injected_bridges) >= 2:
+                        break
+                if injected_bridges or any(r.path_tier == "bridge" for r in candidates):
+                    for res in candidates:
+                        if not res.path_tier:
+                            res.path_tier = "top_up"
+
+        combined = candidates + injected_bridges
+        combined.sort(key=lambda r: r.score, reverse=True)
+        return combined
+
     def search(
         self,
         query: str,
@@ -305,10 +445,14 @@ class HybridSearcher:
         file_pattern: Optional[str] = None,
     ) -> List[SearchResult]:
         """
-        Executes pure CPU/RAM pre-filtered search with Stage-2 Late-Interaction Structural Reranking:
+        Executes pure CPU/RAM pre-filtered search with Stage-2 Late-Interaction Structural Reranking,
+        Call-Graph Path Confirmation (Confirmed vs. Top-Up), and Interleaved Bridge Re-Seeding:
         - "hybrid" (default): RRF of BM25 Lexical + AST Symbol/Graph Structural Search + Stage-2 Reranker
         - "symbol" / "lexical": Pre-filtered BM25 keyword/symbol search + exact symbol boost
         """
+        if not query or not query.strip() or top_k <= 0:
+            return []
+
         raw_query_tokens = LexicalStore.TOKEN_REGEX.findall(query)
         expanded_query = self.expand_code_query(query) if self.enable_query_expansion else query
         expanded_tokens = LexicalStore.tokenize(expanded_query)
@@ -402,4 +546,10 @@ class HybridSearcher:
                 )
             )
 
+        candidates = self._apply_path_confirmation_and_bridging(
+            candidates=candidates,
+            chunks_map=chunks_map,
+            top_k=top_k,
+            filter_fn=filter_fn,
+        )
         return self._deduplicate_and_merge_results(candidates, top_k=top_k)

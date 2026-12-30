@@ -418,6 +418,39 @@ class CodebaseRAGPipeline:
         cleaned = (text[: m.start()] + text[m.end() :]).strip()
         return cleaned, page_num
 
+    @staticmethod
+    def _parse_graph_directives(text: str) -> Tuple[str, List[str], str]:
+        """
+        Extracts optional `@intent=...` and `@dir=calls|callers|both` directives from `graph:` or `plan:` queries.
+        Returns `(cleaned_target, intent_tokens, direction)`.
+        """
+        import re as _re
+
+        if not text:
+            return "", [], "both"
+
+        direction = "both"
+        dir_match = _re.search(r"(?:^|\s)@dir=(calls|callers|both)\b", text, flags=_re.IGNORECASE)
+        if dir_match:
+            direction = dir_match.group(1).lower()
+            text = (text[: dir_match.start()] + " " + text[dir_match.end() :]).strip()
+
+        intent_tokens: List[str] = []
+        # Support @intent="multi word" or @intent=token1,token2 or trailing @intent=foo bar
+        intent_quoted = _re.search(r'(?:^|\s)@intent=(?:"([^"]+)"|\'([^\']+)\')', text, flags=_re.IGNORECASE)
+        if intent_quoted:
+            intent_raw = intent_quoted.group(1) or intent_quoted.group(2) or ""
+            intent_tokens.extend(t for t in _re.split(r"[\s,]+", intent_raw.strip()) if t)
+            text = (text[: intent_quoted.start()] + " " + text[intent_quoted.end() :]).strip()
+        else:
+            intent_unquoted = _re.search(r"(?:^|\s)@intent=([^\n]+)$", text, flags=_re.IGNORECASE)
+            if intent_unquoted:
+                intent_raw = intent_unquoted.group(1).strip()
+                intent_tokens.extend(t for t in _re.split(r"[\s,]+", intent_raw) if t)
+                text = text[: intent_unquoted.start()].strip()
+
+        return text.strip(), intent_tokens, direction
+
     def search(
         self,
         query: str,
@@ -431,7 +464,9 @@ class CodebaseRAGPipeline:
         Performs high-speed search across the indexed codebase with query-prioritized progressive sync.
         Also supports O(1) direct in-memory cursor queries:
         - `chunk:<chunk_id>` (or `chunk:id1,id2`): Retrieves exact chunk(s) by ID directly from RAM.
-        - `graph:<symbol_name>`: Retrieves symbol definition + 1-hop outgoing callees & incoming callers.
+        - `graph:<symbol_name> [@intent=...] [@dir=calls|callers|both]`: Intent-pruned 1-hop ego-network.
+        - `plan:<SymA -> SymB -> SymC> [@intent=...] [@dir=calls|callers|both]`: Parse-Don't-Execute
+          planned single-hop traversal with soft AST fallback and bridge discovery.
         - `<query> @page:<N>`: Cursor pagination through ranked search candidates.
         """
         clean_query, page_num = self._parse_page_directive(query)
@@ -444,6 +479,12 @@ class CodebaseRAGPipeline:
 
         if not self._searcher or len(self._vector_store) == 0:
             return []
+
+        filter_fn = (
+            (lambda c: self._searcher.matches_file_pattern(c.file_path, file_pattern))
+            if (file_pattern and file_pattern.strip())
+            else None
+        )
 
         # 1. Direct O(1) Chunk Pointer Navigation: query="chunk:path/to/file.py:2"
         if clean_query.lower().startswith("chunk:"):
@@ -469,19 +510,75 @@ class CodebaseRAGPipeline:
                     )
             return direct_results
 
-        # 2. Direct 1-Hop Call-Graph Ego-Network Navigation: query="graph:SymbolName"
+        # 1b. Parse-Don't-Execute Planned Single-Hop Traversal: query="plan:SymA -> SymB -> SymC"
+        if clean_query.lower().startswith("plan:"):
+            raw_plan, intent_tokens, direction = self._parse_graph_directives(clean_query[5:].strip())
+            confirmed_hops, _ = self._vector_store.execute_planned_traversal(
+                plan_query=raw_plan,
+                max_per_hop=2,
+                intent_tokens=intent_tokens,
+                direction=direction,
+                filter_fn=filter_fn,
+            )
+            plan_results: List[SearchResult] = []
+            total_hops = max(1, len(confirmed_hops))
+            for idx_h, (hop_label, h_chunk) in enumerate(confirmed_hops):
+                tier = "bridge" if hop_label.startswith("plan_bridge:") else "confirmed"
+                plan_results.append(
+                    SearchResult(
+                        chunk_id=h_chunk.chunk_id,
+                        file_path=h_chunk.file_path,
+                        start_line=h_chunk.start_line,
+                        end_line=h_chunk.end_line,
+                        language=h_chunk.language,
+                        symbols=h_chunk.symbols,
+                        score=round(1.0 - (idx_h / (total_hops + 1)) * 0.2, 4),
+                        raw_code=h_chunk.raw_code,
+                        search_type=hop_label,
+                        scope=h_chunk.scope,
+                        signatures=h_chunk.signatures,
+                        path_tier=tier,
+                        path_reason=hop_label,
+                    )
+                )
+            if plan_results:
+                return plan_results[: max(top_k, 6)]
+            # Soft fallback to hybrid search if plan had no resolvable AST symbols
+            fallback_q = raw_plan.replace("->", " ").replace("=>", " ").strip()
+            if fallback_q:
+                return self._searcher.search(
+                    query=fallback_q, top_k=top_k, mode="hybrid", file_pattern=file_pattern
+                )
+            return []
+
+        # 2. Direct Intent-Pruned 1-Hop Call-Graph Ego-Network Navigation: query="graph:SymbolName [@intent=...] [@dir=...]"
         if clean_query.lower().startswith("graph:"):
-            sym_target = clean_query[6:].strip()
-            exact_defs, ci_defs = self._vector_store.lookup_symbol_chunks(sym_target)
+            raw_graph_body, intent_tokens, direction = self._parse_graph_directives(clean_query[6:].strip())
+            # Support optional inline intent after symbol name: "graph:OrderService payment rollback"
+            parts = raw_graph_body.split()
+            sym_target = parts[0] if parts else ""
+            if len(parts) > 1:
+                intent_tokens = intent_tokens + parts[1:]
+
+            exact_defs, ci_defs = self._vector_store.lookup_symbol_chunks(sym_target) if sym_target else ([], [])
             seed_chunks = exact_defs if exact_defs else ci_defs
-            if not seed_chunks:
-                seed_res = self._searcher.search(query=sym_target, top_k=2, mode="hybrid", file_pattern=file_pattern)
+            if filter_fn is not None and seed_chunks:
+                seed_chunks = [c for c in seed_chunks if filter_fn(c)]
+            if not seed_chunks and raw_graph_body:
+                seed_res = self._searcher.search(
+                    query=raw_graph_body, top_k=2, mode="hybrid", file_pattern=file_pattern
+                )
                 seed_chunks = [
                     self._vector_store.get_chunk_by_id(r.chunk_id)
                     for r in seed_res
                     if self._vector_store.get_chunk_by_id(r.chunk_id) is not None
                 ]
-            outgoing, incoming = self._vector_store.get_graph_neighbors(seed_chunks, max_neighbors=top_k)
+            outgoing, incoming = self._vector_store.get_graph_neighbors(
+                seed_chunks,
+                max_neighbors=top_k,
+                intent_tokens=intent_tokens if intent_tokens else None,
+                direction=direction,
+            )
             graph_results: List[SearchResult] = []
             for sc in seed_chunks[:2]:
                 graph_results.append(
@@ -497,9 +594,13 @@ class CodebaseRAGPipeline:
                         search_type="graph_seed",
                         scope=sc.scope,
                         signatures=sc.signatures,
+                        path_tier="confirmed",
+                        path_reason=f"graph_seed:{sym_target}",
                     )
                 )
             for sym_edge, neigh_chunk in outgoing + incoming:
+                if filter_fn is not None and not filter_fn(neigh_chunk):
+                    continue
                 graph_results.append(
                     SearchResult(
                         chunk_id=neigh_chunk.chunk_id,
@@ -513,6 +614,8 @@ class CodebaseRAGPipeline:
                         search_type=f"graph_hop:{sym_edge}",
                         scope=neigh_chunk.scope,
                         signatures=neigh_chunk.signatures,
+                        path_tier="confirmed",
+                        path_reason=f"{sym_target} -> {sym_edge}",
                     )
                 )
             return graph_results[: max(top_k, 6)]
@@ -599,8 +702,13 @@ class CodebaseRAGPipeline:
                 seed_chunks.append(c)
 
         if seed_chunks and len(self._vector_store) > 0:
+            clean_q, _ = self._parse_page_directive(query)
+            intent_tokens = self._vector_store._tokenize_intent(clean_q) if clean_q else None
             outgoing, incoming = self._vector_store.get_graph_neighbors(
-                seed_chunks, exclude_ids=shown_ids, max_neighbors=4
+                seed_chunks,
+                exclude_ids=shown_ids,
+                max_neighbors=4,
+                intent_tokens=intent_tokens,
             )
             if outgoing or incoming:
                 footer_lines.append("\n#### 🧭 Next Graph Hops (1-Hop Call-Graph Pointers)")
