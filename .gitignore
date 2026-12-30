@@ -11,3 +11,7 @@ build/
 .env
 .cursor/
 .DS_Store
+
+# Rust build artifacts
+/target/
+**/*.rs.bk
