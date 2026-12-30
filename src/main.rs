@@ -1,6 +1,7 @@
 mod branch_inspector;
 mod chunker;
 mod config;
+mod git_state;
 mod graph_store;
 mod hybrid;
 mod lexical;
@@ -8,6 +9,7 @@ mod mcp;
 mod models;
 mod pipeline;
 mod tracker;
+mod watcher;
 
 use clap::{Parser, Subcommand};
 use pipeline::CodebaseRagPipeline;
@@ -266,5 +268,138 @@ def handle_request(token: str):
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_non_git_local_project_fallback_and_sync() {
+        let tmp = std::env::temp_dir().join(format!("ag_rag_nongit_{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("ag_rag_nongit_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::fs::write(tmp.join("app.py"), "def greet():\n    return 'hello'\n").unwrap();
+        assert!(crate::git_state::GitHeadState::detect(&tmp).is_none());
+
+        let cfg = RagConfig {
+            global_cache_dir: cache_dir.clone(),
+            ..Default::default()
+        };
+        let mut pipe = CodebaseRagPipeline::new(cfg);
+        pipe.enable_watcher = false; // Explicitly test non-watcher fallback path
+
+        let s1 = pipe.index_codebase(&tmp, true, None, None).unwrap();
+        assert_eq!(s1.added_files, 1);
+
+        let st = pipe.status(&tmp).unwrap();
+        assert!(st.contains("Non-Git Local Project"));
+        assert!(st.contains("Filesystem Fallback"));
+
+        // Add a second file and verify progressive sync picks it up
+        std::fs::write(tmp.join("extra.py"), "def extra_fn():\n    return 42\n").unwrap();
+        let s2 = pipe.index_codebase(&tmp, false, None, None).unwrap();
+        assert_eq!(s2.added_files, 1);
+        assert_eq!(s2.unchanged_files, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_git_branch_switch_catches_same_byte_size_edit() {
+        let tmp = std::env::temp_dir().join(format!("ag_rag_gitbranch_{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("ag_rag_gitbranch_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(tmp.join(".git/refs/heads")).unwrap();
+
+        // Simulate branch `main`
+        std::fs::write(tmp.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            tmp.join(".git/refs/heads/main"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("logic.py"),
+            "def mode_flag():\n    return 'AAAA'\n",
+        )
+        .unwrap();
+
+        let cfg = RagConfig {
+            global_cache_dir: cache_dir.clone(),
+            ..Default::default()
+        };
+        let mut pipe = CodebaseRagPipeline::new(cfg);
+        let s1 = pipe.index_codebase(&tmp, true, None, None).unwrap();
+        assert_eq!(s1.added_files, 1);
+        assert_eq!(pipe.git_head.as_ref().unwrap().branch, "main");
+
+        // Simulate branch switch to `feat` with EXACT SAME byte size ('AAAA' -> 'BBBB')
+        std::fs::write(tmp.join(".git/HEAD"), "ref: refs/heads/feat\n").unwrap();
+        std::fs::write(
+            tmp.join(".git/refs/heads/feat"),
+            "2222222222222222222222222222222222222222\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("logic.py"),
+            "def mode_flag():\n    return 'BBBB'\n",
+        )
+        .unwrap();
+
+        // Search must automatically detect Git HEAD change & re-sync even within 30s watcher window
+        let out = pipe
+            .search_formatted("BBBB", &tmp, 5, "hybrid", None)
+            .unwrap();
+        assert!(out.contains("BBBB"));
+        assert_eq!(pipe.git_head.as_ref().unwrap().branch, "feat");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_git_worktree_and_packed_refs_detection() {
+        let tmp = std::env::temp_dir().join(format!("ag_rag_worktree_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let main_git = tmp.join("main_repo/.git");
+        let wt_git = main_git.join("worktrees/wt1");
+        let wt_dir = tmp.join("wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/release\n").unwrap();
+        std::fs::write(
+            main_git.join("packed-refs"),
+            "# pack-refs\nabcdef1234567890abcdef1234567890abcdef12 refs/heads/release\n",
+        )
+        .unwrap();
+
+        let head = crate::git_state::GitHeadState::detect(&wt_dir).expect("should detect worktree");
+        assert!(head.is_worktree);
+        assert_eq!(head.branch, "release");
+        assert_eq!(head.commit_sha, "abcdef1234567890abcdef1234567890abcdef12");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_multi_repo_lru_cache_eviction() {
+        let mut cache = crate::mcp::RepoLruCache::default();
+        for i in 0..6 {
+            let p = PathBuf::from(format!("C:/fake_repo_{}", i));
+            let _ = cache.get_or_create(&p);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(cache.len(), 4);
     }
 }

@@ -1,15 +1,25 @@
 use crate::branch_inspector::BranchInspector;
 use crate::chunker::SmartCodeChunker;
 use crate::config::RagConfig;
+use crate::git_state::GitHeadState;
 use crate::graph_store::GraphStore;
 use crate::hybrid::HybridSearcher;
 use crate::lexical::LexicalStore;
 use crate::models::{CodeChunk, FileState, IndexSummary, SearchResult};
 use crate::tracker::ProgressiveTracker;
+use crate::watcher::RepoWatcher;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetadataBundle {
+    #[serde(default)]
+    git_head: Option<GitHeadState>,
+    files: HashMap<String, FileState>,
+}
 
 pub struct CodebaseRagPipeline {
     pub config: RagConfig,
@@ -18,6 +28,10 @@ pub struct CodebaseRagPipeline {
     pub searcher: HybridSearcher,
     pub current_codebase: Option<PathBuf>,
     pub file_states: HashMap<String, FileState>,
+    pub git_head: Option<GitHeadState>,
+    pub watcher: Option<RepoWatcher>,
+    pub last_synced_at: Option<Instant>,
+    pub enable_watcher: bool,
 }
 
 impl Default for CodebaseRagPipeline {
@@ -36,25 +50,52 @@ impl CodebaseRagPipeline {
             searcher: HybridSearcher::new(rrf_k),
             current_codebase: None,
             file_states: HashMap::new(),
+            git_head: None,
+            watcher: None,
+            last_synced_at: None,
+            enable_watcher: true,
         }
     }
 
-    fn load_metadata(storage_dir: &Path) -> HashMap<String, FileState> {
+    fn load_metadata(storage_dir: &Path) -> (Option<GitHeadState>, HashMap<String, FileState>) {
         let path = storage_dir.join("metadata.json");
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
-            Err(_) => return HashMap::new(),
+            Err(_) => return (None, HashMap::new()),
         };
-        serde_json::from_slice::<HashMap<String, FileState>>(&bytes).unwrap_or_default()
+        if let Ok(bundle) = serde_json::from_slice::<MetadataBundle>(&bytes) {
+            return (bundle.git_head, bundle.files);
+        }
+        // Backward compatibility with v2.0 flat HashMap<String, FileState>
+        let legacy =
+            serde_json::from_slice::<HashMap<String, FileState>>(&bytes).unwrap_or_default();
+        (None, legacy)
     }
 
     fn save_metadata(&self, storage_dir: &Path) -> anyhow::Result<()> {
         let path = storage_dir.join("metadata.json");
         let tmp = storage_dir.join("metadata.json.tmp");
-        let json = serde_json::to_vec(&self.file_states)?;
+        let bundle = MetadataBundle {
+            git_head: self.git_head.clone(),
+            files: self.file_states.clone(),
+        };
+        let json = serde_json::to_vec(&bundle)?;
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
+    }
+
+    fn ensure_watcher(&mut self, resolved: &Path) {
+        if !self.enable_watcher {
+            return;
+        }
+        let need_new = self.watcher.is_none() || self.current_codebase.as_deref() != Some(resolved);
+        if need_new {
+            self.watcher = Some(RepoWatcher::start(
+                resolved,
+                self.config.ignored_dirs.clone(),
+            ));
+        }
     }
 
     pub fn load_index(&mut self, codebase_dir: &Path) -> bool {
@@ -68,12 +109,18 @@ impl CodebaseRagPipeline {
         self.graph = GraphStore::new();
         self.lexical = LexicalStore::new();
         self.file_states.clear();
+        self.git_head = None;
+        self.watcher = None;
+        self.last_synced_at = None;
 
         let loaded = self.graph.load(&storage_dir);
-        self.file_states = Self::load_metadata(&storage_dir);
+        let (head, files) = Self::load_metadata(&storage_dir);
+        self.git_head = head;
+        self.file_states = files;
         if loaded && !self.graph.is_empty() {
             self.lexical.build_from_chunks(&self.graph.chunks);
         }
+        self.ensure_watcher(&resolved);
         self.current_codebase = Some(resolved);
         loaded
     }
@@ -85,6 +132,17 @@ impl CodebaseRagPipeline {
         file_pattern: Option<&str>,
         max_files: Option<usize>,
     ) -> anyhow::Result<IndexSummary> {
+        self.index_codebase_internal(codebase_dir, force_full, file_pattern, max_files, false)
+    }
+
+    fn index_codebase_internal(
+        &mut self,
+        codebase_dir: &Path,
+        force_full: bool,
+        file_pattern: Option<&str>,
+        max_files: Option<usize>,
+        force_hash_verify: bool,
+    ) -> anyhow::Result<IndexSummary> {
         let t0 = Instant::now();
         let resolved = codebase_dir
             .canonicalize()
@@ -95,9 +153,17 @@ impl CodebaseRagPipeline {
             self.graph = GraphStore::new();
             self.lexical = LexicalStore::new();
             self.file_states.clear();
+            self.git_head = None;
         } else if self.current_codebase.as_deref() != Some(resolved.as_path()) {
             self.load_index(&resolved);
         }
+
+        self.ensure_watcher(&resolved);
+
+        // Detect Git HEAD (returns None cleanly for non-Git local projects)
+        let current_head = GitHeadState::detect(&resolved);
+        let head_changed = current_head != self.git_head;
+        let verify_hashes = force_hash_verify || head_changed;
 
         let tracker = ProgressiveTracker::new(&resolved, &self.config);
         let mut scanned = tracker.scan_codebase_files();
@@ -113,8 +179,17 @@ impl CodebaseRagPipeline {
             }
         }
 
-        let (report, new_states) = tracker.detect_changes(&self.file_states, &scanned);
+        let (report, new_states) =
+            tracker.detect_changes(&self.file_states, &scanned, verify_hashes);
         if !force_full && !report.has_changes() && !self.graph.is_empty() {
+            if head_changed {
+                self.git_head = current_head;
+                let _ = self.save_metadata(&storage_dir);
+            }
+            if let Some(w) = &self.watcher {
+                w.clear_dirty();
+            }
+            self.last_synced_at = Some(Instant::now());
             self.current_codebase = Some(resolved);
             return Ok(IndexSummary {
                 added_files: 0,
@@ -156,7 +231,12 @@ impl CodebaseRagPipeline {
         self.graph.add_chunks(new_chunks);
         self.lexical.build_from_chunks(&self.graph.chunks);
         self.file_states = new_states;
+        self.git_head = current_head;
         self.current_codebase = Some(resolved);
+        if let Some(w) = &self.watcher {
+            w.clear_dirty();
+        }
+        self.last_synced_at = Some(Instant::now());
 
         self.graph.save(&storage_dir)?;
         self.save_metadata(&storage_dir)?;
@@ -180,12 +260,47 @@ impl CodebaseRagPipeline {
         if self.current_codebase.as_deref() != Some(resolved.as_path()) || self.graph.is_empty() {
             let loaded = self.load_index(&resolved);
             if !loaded || self.graph.is_empty() {
-                self.index_codebase(&resolved, false, None, None)?;
+                self.index_codebase_internal(&resolved, false, None, None, false)?;
                 return Ok(());
             }
         }
-        // Quick progressive sync
-        let _ = self.index_codebase(&resolved, false, None, None);
+
+        self.ensure_watcher(&resolved);
+
+        // Check Git HEAD state (returns None for non-Git local projects)
+        let current_head = GitHeadState::detect(&resolved);
+        let head_changed = current_head != self.git_head;
+
+        let (watcher_active, watcher_dirty, watcher_force_hash) = match &self.watcher {
+            Some(w) => (w.active, w.is_dirty(), w.take_force_hash_verify()),
+            None => (false, false, false),
+        };
+
+        let elapsed = self
+            .last_synced_at
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::from_secs(3600));
+
+        // Enterprise Fast-Path:
+        // 1. If OS watcher is active, no dirty event occurred, Git HEAD is unchanged,
+        //    and periodic safety sweep (< 30s) hasn't expired -> 0ms disk walk!
+        if watcher_active && !watcher_dirty && !head_changed && elapsed < Duration::from_secs(30) {
+            return Ok(());
+        }
+
+        // 2. Fallback when OS watcher is unavailable (e.g. network drive / permissions):
+        //    use a 2s cooldown unless Git HEAD changed.
+        if !watcher_active && !head_changed && elapsed < Duration::from_secs(2) {
+            return Ok(());
+        }
+
+        let _ = self.index_codebase_internal(
+            &resolved,
+            false,
+            None,
+            None,
+            head_changed || watcher_force_hash,
+        );
         Ok(())
     }
 
@@ -710,22 +825,35 @@ impl CodebaseRagPipeline {
         if self.current_codebase.as_deref() != Some(resolved.as_path()) {
             self.load_index(&resolved);
         }
+        let current_head = GitHeadState::detect(&resolved);
+        let head_changed = current_head != self.git_head;
         let tracker = ProgressiveTracker::new(&resolved, &self.config);
         let scanned = tracker.scan_codebase_files();
-        let (report, _) = tracker.detect_changes(&self.file_states, &scanned);
+        let (report, _) = tracker.detect_changes(&self.file_states, &scanned, head_changed);
 
         let status_label = if self.graph.is_empty() {
             "[NOT INDEXED]"
-        } else if report.has_changes() {
+        } else if report.has_changes() || head_changed {
             "[PENDING CHANGES]"
         } else {
             "[IN SYNC]"
         };
 
+        let git_label = match &current_head {
+            Some(h) => h.display_label(),
+            None => "Non-Git Local Project (Filesystem Sync)".to_string(),
+        };
+        let sync_mode = match &self.watcher {
+            Some(w) if w.active => "OS File Watcher (Active + 30s Safety Sweep)",
+            _ => "Filesystem Fallback (2s Cooldown)",
+        };
+
         Ok(format!(
-            "Codebase RAG Status for `{}`:\n- Status: {}\n- Engine: Rust v2.0 (Pure CPU/RAM Zero-Vector AST + BM25 Graph)\n- Total Source Files: {}\n- Indexed Files in DB: {}\n- Total Chunks: {}\n- Pending Changes -> Added: {}, Modified: {}, Deleted: {}\n- Storage Location: `{}`",
+            "Codebase RAG Status for `{}`:\n- Status: {}\n- Engine: Rust v2.1 (Pure CPU/RAM Zero-Vector AST + BM25 Graph)\n- Git State: {}\n- Sync Mode: {}\n- Total Source Files: {}\n- Indexed Files in DB: {}\n- Total Chunks: {}\n- Pending Changes -> Added: {}, Modified: {}, Deleted: {}\n- Storage Location: `{}`",
             codebase_dir.display(),
             status_label,
+            git_label,
+            sync_mode,
             scanned.len(),
             self.file_states.len(),
             self.graph.len(),

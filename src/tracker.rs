@@ -86,6 +86,7 @@ impl<'a> ProgressiveTracker<'a> {
         &self,
         previous_states: &HashMap<String, FileState>,
         current_files: &[PathBuf],
+        verify_all_hashes: bool,
     ) -> (ChangeReport, HashMap<String, FileState>) {
         // Compute current metadata & hashes in parallel via rayon
         let entries: Vec<(String, FileState, u8)> = current_files
@@ -102,7 +103,8 @@ impl<'a> ProgressiveTracker<'a> {
                     .unwrap_or(0.0);
 
                 if let Some(prev) = previous_states.get(&rel) {
-                    if prev.size == size && (prev.mtime - mtime).abs() < 1e-4 {
+                    if !verify_all_hashes && prev.size == size && (prev.mtime - mtime).abs() < 1e-4
+                    {
                         return Some((rel, prev.clone(), 0u8)); // unchanged fast-path
                     }
                     let hash = Self::compute_hash(full_path);

@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-codebase-rag"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Ultra-fast Zero-Vector AST + BM25 + In-Memory Call-Graph Codebase RAG MCP Server in Rust"
 license = "MIT"
@@ -15,6 +15,7 @@ clap = { version = "4.5", features = ["derive"] }
 dirs = "6.0"
 globset = "0.4"
 ignore = "0.4"
+notify = "8.0"
 rayon = "1.10"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }

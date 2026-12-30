@@ -2,14 +2,81 @@ use crate::pipeline::CodebaseRagPipeline;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
+
+const MAX_CACHED_REPOS: usize = 4;
 
 #[derive(Clone)]
 struct JobStatus {
     running: bool,
     last_result: String,
+}
+
+struct CachedRepo {
+    pipeline: Arc<Mutex<CodebaseRagPipeline>>,
+    last_used: Instant,
+}
+
+/// Bounded Multi-Repo LRU RAM Cache so switching between up to 4 repositories
+/// in one MCP session is 0ms, while evicted repos cleanly drop their OS watchers.
+#[derive(Default)]
+pub struct RepoLruCache {
+    entries: HashMap<String, CachedRepo>,
+}
+
+impl RepoLruCache {
+    pub fn normalize_key(path: &Path) -> String {
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let raw = resolved.to_string_lossy();
+        let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        cleaned
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
+    }
+
+    pub fn get_or_create(&mut self, target: &Path) -> Arc<Mutex<CodebaseRagPipeline>> {
+        let key = Self::normalize_key(target);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = Instant::now();
+            return Arc::clone(&entry.pipeline);
+        }
+
+        // Evict least-recently-used repo when at capacity
+        if self.entries.len() >= MAX_CACHED_REPOS {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+
+        let pipe = Arc::new(Mutex::new(CodebaseRagPipeline::default()));
+        self.entries.insert(
+            key,
+            CachedRepo {
+                pipeline: Arc::clone(&pipe),
+                last_used: Instant::now(),
+            },
+        );
+        pipe
+    }
+
+    pub fn evict(&mut self, target: &Path) {
+        let key = Self::normalize_key(target);
+        self.entries.remove(&key);
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 fn resolve_target(codebase_path: &str) -> PathBuf {
@@ -25,7 +92,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "codebase_rag_index",
-            "description": "Initializes or progressively re-indexes a codebase for high-speed AST + BM25 + Call-Graph search (Rust v2 engine).",
+            "description": "Initializes or progressively re-indexes a codebase for high-speed AST + BM25 + Call-Graph search (Rust v2.1 engine with Git HEAD & OS Watcher).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -92,7 +159,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codebase_rag_status",
-            "description": "Checks the current indexing and synchronization status of a codebase.",
+            "description": "Checks the current indexing, Git branch, watcher, and synchronization status of a codebase.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -117,7 +184,7 @@ fn tool_definitions() -> Value {
 }
 
 pub fn run_mcp_stdio() -> anyhow::Result<()> {
-    let pipeline = Arc::new(Mutex::new(CodebaseRagPipeline::default()));
+    let cache = Arc::new(Mutex::new(RepoLruCache::default()));
     let jobs: Arc<Mutex<HashMap<String, JobStatus>>> = Arc::new(Mutex::new(HashMap::new()));
 
     let stdin = io::stdin();
@@ -142,7 +209,6 @@ pub fn run_mcp_stdio() -> anyhow::Result<()> {
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        // Notifications have no id and expect no response
         if id.is_none() {
             continue;
         }
@@ -172,7 +238,7 @@ pub fn run_mcp_stdio() -> anyhow::Result<()> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let text = dispatch_tool(tool_name, &args, &pipeline, &jobs);
+                let text = dispatch_tool(tool_name, &args, &cache, &jobs);
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -199,7 +265,7 @@ pub fn run_mcp_stdio() -> anyhow::Result<()> {
 fn dispatch_tool(
     name: &str,
     args: &Value,
-    pipeline: &Arc<Mutex<CodebaseRagPipeline>>,
+    cache: &Arc<Mutex<RepoLruCache>>,
     jobs: &Arc<Mutex<HashMap<String, JobStatus>>>,
 ) -> String {
     let cb_path = args
@@ -207,6 +273,22 @@ fn dispatch_tool(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let target = resolve_target(cb_path);
+
+    // Guard against deleted / non-existent target directory
+    if !target.exists() || !target.is_dir() {
+        if let Ok(mut c) = cache.lock() {
+            c.evict(&target);
+        }
+        return format!(
+            "Error: Target directory does not exist or is not a directory: {}",
+            target.display()
+        );
+    }
+
+    let pipeline = match cache.lock() {
+        Ok(mut c) => c.get_or_create(&target),
+        Err(e) => return format!("Cache lock error: {}", e),
+    };
 
     match name {
         "codebase_rag_index" | "codebase_rag_sync" => {
@@ -248,7 +330,7 @@ fn dispatch_tool(
                 };
             }
 
-            let key = target.to_string_lossy().to_string();
+            let key = RepoLruCache::normalize_key(&target);
             if let Ok(mut jmap) = jobs.lock() {
                 if jmap.get(&key).map(|j| j.running).unwrap_or(false) {
                     return format!(
@@ -265,7 +347,7 @@ fn dispatch_tool(
                 );
             }
 
-            let p_clone = Arc::clone(pipeline);
+            let p_clone = Arc::clone(&pipeline);
             let j_clone = Arc::clone(jobs);
             let t_clone = target.clone();
             thread::spawn(move || {
@@ -297,7 +379,7 @@ fn dispatch_tool(
             });
 
             format!(
-                "[BACKGROUND INDEXING STARTED] Rust v2 engine indexing `{}` in background. Use `codebase_rag_status` to check completion.",
+                "[BACKGROUND INDEXING STARTED] Rust v2.1 engine indexing `{}` in background. Use `codebase_rag_status` to check completion.",
                 target.display()
             )
         }
@@ -375,7 +457,7 @@ fn dispatch_tool(
                 Ok(s) => s,
                 Err(e) => format!("Status error: {}", e),
             };
-            let key = target.to_string_lossy().to_string();
+            let key = RepoLruCache::normalize_key(&target);
             if let Ok(jmap) = jobs.lock() {
                 if let Some(j) = jmap.get(&key) {
                     base.push_str(&format!(
