@@ -362,6 +362,20 @@ impl SemanticStore {
     }
 
     pub fn load_external_vocab_file(&mut self, path: &Path) -> bool {
+        let bin_path = path.with_extension("bin");
+        // Fast-path: load pre-cached bincode `vocab_vectors.bin` (~10ms!)
+        if let Ok(bytes) = std::fs::read(&bin_path) {
+            if let Ok(map) = bincode::deserialize::<HashMap<String, Vec<f32>>>(&bytes) {
+                if let Some(first) = map.values().next() {
+                    if !first.is_empty() {
+                        self.dim = first.len();
+                        self.external_vocab = Some(map);
+                        return true;
+                    }
+                }
+            }
+        }
+
         let Ok(bytes) = std::fs::read(path) else {
             return false;
         };
@@ -371,6 +385,13 @@ impl SemanticStore {
         if let Some(first) = map.values().next() {
             if !first.is_empty() {
                 self.dim = first.len();
+                // Auto-cache as bincode for instant ~10ms subsequent loads
+                if let Ok(bin) = bincode::serialize(&map) {
+                    let tmp = path.with_extension("bin.tmp");
+                    if std::fs::write(&tmp, bin).is_ok() {
+                        let _ = std::fs::rename(&tmp, &bin_path);
+                    }
+                }
                 self.external_vocab = Some(map);
                 return true;
             }
