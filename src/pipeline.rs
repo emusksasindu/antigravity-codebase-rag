@@ -133,6 +133,13 @@ impl CodebaseRagPipeline {
         self.last_synced_at = None;
 
         let loaded = self.graph.load(&storage_dir);
+        // Auto-prune any legacy Python v1 cache files (`index_meta.json`, `vectors.npy`)
+        for legacy in ["index_meta.json", "vectors.npy", "chunks.json"] {
+            let p = storage_dir.join(legacy);
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
         let (head, files) = Self::load_metadata(&storage_dir);
         self.git_head = head;
         self.file_states = files;
@@ -223,9 +230,12 @@ impl CodebaseRagPipeline {
             });
         }
 
+        // Always remove any pre-existing chunks for added + modified + deleted files
+        // so stale/migrated chunks can NEVER duplicate alongside freshly parsed chunks.
         let stale_files: HashSet<String> = report
-            .modified
+            .added
             .iter()
+            .chain(report.modified.iter())
             .chain(report.deleted.iter())
             .cloned()
             .collect();
@@ -1095,7 +1105,7 @@ impl CodebaseRagPipeline {
         };
 
         Ok(format!(
-            "Codebase RAG Status for `{}`:\n- Status: {}\n- Engine: Rust v3.1 (tree-sitter AST + BM25 + Call-Graph + Model2Vec + Quality/SCA)\n- Semantic Layer: {}\n- Cache Format: bincode (`chunks.bin`)\n- Git State: {}\n- Sync Mode: {}\n- Total Source Files: {}\n- Indexed Files in DB: {}\n- Total Chunks: {}\n- Pending Changes -> Added: {}, Modified: {}, Deleted: {}\n- Storage Location: `{}`",
+            "Codebase RAG Status for `{}`:\n- Status: {}\n- Engine: Rust v3.2 (tree-sitter AST + BM25 + Call-Graph + Model2Vec + SonarQube Quality/SCA)\n- Semantic Layer: {}\n- Cache Format: bincode (`chunks.bin`)\n- Git State: {}\n- Sync Mode: {}\n- Total Source Files: {}\n- Indexed Files in DB: {}\n- Total Chunks: {}\n- Pending Changes -> Added: {}, Modified: {}, Deleted: {}\n- Storage Location: `{}`",
             codebase_dir.display(),
             status_label,
             self.semantic.mode_label(),
