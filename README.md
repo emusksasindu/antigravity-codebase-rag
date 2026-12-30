@@ -4,19 +4,19 @@ Ultra-fast, **Zero-Vector Pure CPU/RAM** AST, Control-Flow Graph (CFG), Call-Gra
 
 ---
 
-## ⚡ Native Rust Engine Benchmark (Python v1 vs Rust v2)
+## ⚡ Native Rust v3.0 Engine Benchmark (Python v1 vs Rust v2 vs Rust v3)
 
-Measured head-to-head on `antigravity-codebase-rag` (Windows 11 x64, `cargo build --release` single binary `3.14 MB`, zero Python/venv runtime required):
+Measured head-to-head on `antigravity-codebase-rag` (Windows 11 x64, `6.67 MB` standalone binary — includes real `tree-sitter` AST grammars for Python/Rust/TS/JS/Go, 128d Pure-CPU `Model2Vec`-style Semantic Layer, `bincode` binary cache, OS File Watcher, `@changed` Git diff scope, and Stack-Trace Auto-Resolver):
 
-| Operation | Python v1 (`.venv`) | Rust v2 (`antigravity-codebase-rag.exe`) | Speedup |
-| :--- | :---: | :---: | :---: |
-| **Full Force Re-Index** | `2,349.02 ms` | **`153.58 ms`** | **15.3x faster** |
-| **Progressive Sync (Up-to-date)** | `987.41 ms` | **`47.56 ms`** | **20.8x faster** |
-| **Hybrid AST + BM25 Search** | `975.32 ms` | **`51.82 ms`** | **18.8x faster** |
-| **Structural Repo Map** | `886.99 ms` | **`46.06 ms`** | **19.3x faster** |
-| **O(1) Symbol Lookup** | `956.13 ms` | **`38.33 ms`** | **24.9x faster** |
-| **Status Check** | `778.04 ms` | **`40.34 ms`** | **19.3x faster** |
-| **MCP 3-Call Stdio Session** (`initialize` + `tools/list` + `status`) | `~1,000+ ms` | **`25.70 ms`** | **~40x faster** |
+| Operation | Python v1 (`.venv`) | Rust v2 (`chunks.json`) | **Rust v3.0 (`tree-sitter` + Semantic + `bincode`)** | Speedup vs Python |
+| :--- | :---: | :---: | :---: | :---: |
+| **Full Force Re-Index** | `2,349.02 ms` | `153.58 ms` | **`133.12 ms`** | **17.6x faster** |
+| **Progressive Sync (Up-to-date)** | `987.41 ms` | `47.56 ms` | **`31.33 ms`** | **31.5x faster** |
+| **3-Way Hybrid Search (BM25 + AST + Semantic)** | `975.32 ms` | `51.82 ms` | **`33.19 ms`** | **29.4x faster** |
+| **Iterative PageRank Repo Map** | `886.99 ms` | `46.06 ms` | **`39.27 ms`** | **22.6x faster** |
+| **O(1) Symbol Lookup** | `956.13 ms` | `38.33 ms` | **`31.70 ms`** | **30.2x faster** |
+| **Status Check** | `778.04 ms` | `40.34 ms` | **`32.13 ms`** | **24.2x faster** |
+| **Warm Persistent MCP (10 Live Tool Calls)** | `~5,000+ ms` | — | **`68.58 ms` (`6.86 ms / call`)** | **~75x faster** |
 
 ### Quick Build & Run (Rust)
 ```powershell

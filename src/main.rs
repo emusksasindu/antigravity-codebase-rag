@@ -8,6 +8,7 @@ mod lexical;
 mod mcp;
 mod models;
 mod pipeline;
+mod semantic;
 mod tracker;
 mod watcher;
 
@@ -487,6 +488,94 @@ def handle_request(token: str):
             core_rank,
             svc_a_rank
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_semantic_search_retrieves_conceptual_synonyms() {
+        let tmp = std::env::temp_dir().join(format!("ag_rag_sem_{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("ag_rag_sem_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Notice: neither "payment" nor "retries" appears literally in `charge_backoff`!
+        std::fs::write(
+            tmp.join("stripe_worker.py"),
+            "def charge_backoff(invoice_id: str, attempt: int):\n    return exponential_delay(attempt)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("ui_theme.py"),
+            "def render_dark_button(label: str):\n    return f'<button>{label}</button>'\n",
+        )
+        .unwrap();
+
+        let cfg = RagConfig {
+            global_cache_dir: cache_dir.clone(),
+            ..Default::default()
+        };
+        let mut pipe = CodebaseRagPipeline::new(cfg);
+        pipe.index_codebase(&tmp, true, None, None).unwrap();
+
+        let out = pipe
+            .search_formatted(
+                "where do we handle payment retries",
+                &tmp,
+                3,
+                "hybrid",
+                None,
+            )
+            .unwrap();
+        assert!(
+            out.contains("charge_backoff"),
+            "Expected semantic match for charge_backoff, got:\n{}",
+            out
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_stack_trace_auto_resolver_and_bincode_cache() {
+        let tmp = std::env::temp_dir().join(format!("ag_rag_trace_{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("ag_rag_trace_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::fs::write(
+            tmp.join("orders.rs"),
+            "pub fn process_order(id: u64) -> Result<(), String> {\n    validate_total(id)?;\n    Ok(())\n}\n\npub fn validate_total(id: u64) -> Result<(), String> {\n    if id == 0 { return Err(\"zero\".into()); }\n    Ok(())\n}\n",
+        )
+        .unwrap();
+
+        let cfg = RagConfig {
+            global_cache_dir: cache_dir.clone(),
+            ..Default::default()
+        };
+        let mut pipe = CodebaseRagPipeline::new(cfg.clone());
+        pipe.index_codebase(&tmp, true, None, None).unwrap();
+
+        // Verify bincode `chunks.bin` was written and reloads cleanly in a fresh pipeline
+        let storage = cfg.resolve_storage_dir(&tmp).unwrap();
+        assert!(storage.join("chunks.bin").exists());
+        let mut pipe2 = CodebaseRagPipeline::new(cfg);
+        assert!(pipe2.load_index(&tmp));
+
+        // Pass a Rust compiler/panic stack trace directly to search
+        let trace_query = "error[E0308]: mismatched types\n  --> orders.rs:7:5\n";
+        let out = pipe2
+            .search_formatted(trace_query, &tmp, 4, "hybrid", None)
+            .unwrap();
+        assert!(out.contains("Stack-Trace / Compiler-Error Root-Cause Resolver"));
+        assert!(out.contains("validate_total"));
+        assert!(out.contains("process_order"));
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&cache_dir);

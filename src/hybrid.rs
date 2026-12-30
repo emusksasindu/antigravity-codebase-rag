@@ -2,6 +2,7 @@ use crate::branch_inspector::BranchInspector;
 use crate::graph_store::GraphStore;
 use crate::lexical::LexicalStore;
 use crate::models::{CodeChunk, SearchResult};
+use crate::semantic::SemanticStore;
 use globset::Glob;
 use std::collections::{HashMap, HashSet};
 
@@ -99,14 +100,17 @@ impl HybridSearcher {
         hits / (expanded_tokens.len() as f64)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
         graph: &GraphStore,
         lexical: &LexicalStore,
+        semantic: &SemanticStore,
         query: &str,
         top_k: usize,
         mode: &str,
         file_pattern: Option<&str>,
+        changed_files: Option<&HashSet<String>>,
     ) -> Vec<SearchResult> {
         if graph.is_empty() || top_k == 0 {
             return Vec::new();
@@ -118,25 +122,51 @@ impl HybridSearcher {
             graph
                 .chunks
                 .get(idx)
-                .map(|c| Self::matches_file_pattern(&c.file_path, file_pattern))
+                .map(|c| {
+                    if let Some(changed) = changed_files {
+                        let norm = c.file_path.replace('\\', "/");
+                        if !changed.contains(&norm) {
+                            return false;
+                        }
+                    }
+                    Self::matches_file_pattern(&c.file_path, file_pattern)
+                })
                 .unwrap_or(false)
         };
 
         let mut rrf_scores: HashMap<usize, f64> = HashMap::new();
 
-        if mode != "symbol" {
+        // 1. Sub-tokenized BM25 Lexical Search
+        if mode != "symbol" && mode != "vector" && mode != "semantic" {
             let bm25_hits = lexical.search(query, candidate_k, filter_fn);
             for (rank, (idx, _score)) in bm25_hits.into_iter().enumerate() {
                 *rrf_scores.entry(idx).or_insert(0.0) += 1.0 / (self.rrf_k + (rank as f64) + 1.0);
             }
         }
 
-        let ast_hits =
-            graph.search_ast_graph(&raw_tokens, &expanded_tokens, candidate_k, filter_fn);
-        let ast_weight = if mode == "symbol" { 2.0 } else { 1.15 };
-        for (rank, (idx, _score)) in ast_hits.into_iter().enumerate() {
-            *rrf_scores.entry(idx).or_insert(0.0) +=
-                ast_weight / (self.rrf_k + (rank as f64) + 1.0);
+        // 2. O(1) AST Symbol & Call-Graph Structural Search
+        if mode != "vector" && mode != "semantic" {
+            let ast_hits =
+                graph.search_ast_graph(&raw_tokens, &expanded_tokens, candidate_k, filter_fn);
+            let ast_weight = if mode == "symbol" { 2.0 } else { 1.15 };
+            for (rank, (idx, _score)) in ast_hits.into_iter().enumerate() {
+                *rrf_scores.entry(idx).or_insert(0.0) +=
+                    ast_weight / (self.rrf_k + (rank as f64) + 1.0);
+            }
+        }
+
+        // 3. Pure-CPU 128d Semantic Vector Search (Model2Vec / Code-Concept + Subword)
+        if mode != "symbol" {
+            let sem_hits = semantic.search(query, candidate_k, filter_fn);
+            let sem_weight = if mode == "vector" || mode == "semantic" {
+                2.0
+            } else {
+                0.85
+            };
+            for (rank, (idx, _score)) in sem_hits.into_iter().enumerate() {
+                *rrf_scores.entry(idx).or_insert(0.0) +=
+                    sem_weight / (self.rrf_k + (rank as f64) + 1.0);
+            }
         }
 
         if rrf_scores.is_empty() {
@@ -211,6 +241,20 @@ impl HybridSearcher {
         let bridge_tokens = graph.extract_bridge_tokens(&seed_chunk_refs, 4);
         let mut cross_boundary_added = 0usize;
         for token in &bridge_tokens {
+            // Also tag any already-retrieved counterpart chunk from a different file sharing this route/event key
+            let primary_file = seed_chunk_refs
+                .iter()
+                .find(|c| c.raw_code.contains(token.as_str()))
+                .map(|c| c.file_path.as_str());
+            for r in &mut results {
+                if r.match_badge.is_empty()
+                    && r.chunk.raw_code.contains(token.as_str())
+                    && Some(r.chunk.file_path.as_str()) != primary_file
+                {
+                    r.match_badge = format!("[BRIDGE via {}]", token);
+                }
+            }
+
             if cross_boundary_added >= 2 {
                 break;
             }

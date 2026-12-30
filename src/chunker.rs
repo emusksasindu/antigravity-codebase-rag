@@ -177,12 +177,170 @@ impl<'a> SmartCodeChunker<'a> {
         };
         let lang = RagConfig::detect_language(full_path);
         let lines: Vec<&str> = content.lines().collect();
+
+        // Try compiler-grade tree-sitter AST first for Python, Rust, TypeScript/JS, and Go
+        if let Some(ts_outlines) = Self::extract_treesitter_outlines(&content, &lines, &lang) {
+            if !ts_outlines.is_empty() {
+                return ts_outlines;
+            }
+        }
+
         if lang == "python" {
             self.extract_python_outlines(&lines)
         } else if lang == "markdown" {
             self.extract_markdown_outlines(&lines)
         } else {
             self.extract_brace_outlines(&lines)
+        }
+    }
+
+    fn extract_treesitter_outlines(
+        content: &str,
+        lines: &[&str],
+        lang: &str,
+    ) -> Option<Vec<SymbolOutline>> {
+        let ts_lang = match lang {
+            "python" => tree_sitter_python::LANGUAGE.into(),
+            "rust" => tree_sitter_rust::LANGUAGE.into(),
+            "typescript" | "javascript" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            "go" => tree_sitter_go::LANGUAGE.into(),
+            _ => return None,
+        };
+
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&ts_lang).ok()?;
+        let tree = parser.parse(content, None)?;
+        let root = tree.root_node();
+
+        let mut outlines = Vec::new();
+        Self::walk_ts_node(root, content.as_bytes(), lines, lang, "", &mut outlines);
+        Some(outlines)
+    }
+
+    fn walk_ts_node(
+        node: tree_sitter::Node<'_>,
+        src: &[u8],
+        lines: &[&str],
+        lang: &str,
+        parent: &str,
+        outlines: &mut Vec<SymbolOutline>,
+    ) {
+        let kind = node.kind();
+
+        // Unwrap Python `decorated_definition` so decorators stay attached to start_line!
+        if lang == "python" && kind == "decorated_definition" {
+            let deco_start_line = node.start_position().row + 1;
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                let ck = child.kind();
+                if ck == "function_definition" || ck == "class_definition" {
+                    Self::record_ts_symbol(
+                        child,
+                        Some(deco_start_line),
+                        src,
+                        lines,
+                        lang,
+                        parent,
+                        outlines,
+                    );
+                }
+            }
+            return;
+        }
+
+        let is_symbol = match lang {
+            "python" => matches!(kind, "function_definition" | "class_definition"),
+            "rust" => matches!(
+                kind,
+                "function_item" | "struct_item" | "enum_item" | "trait_item" | "impl_item"
+            ),
+            "typescript" | "javascript" => matches!(
+                kind,
+                "function_declaration"
+                    | "class_declaration"
+                    | "interface_declaration"
+                    | "method_definition"
+                    | "type_alias_declaration"
+            ),
+            "go" => matches!(
+                kind,
+                "function_declaration" | "method_declaration" | "type_declaration"
+            ),
+            _ => false,
+        };
+
+        if is_symbol {
+            Self::record_ts_symbol(node, None, src, lines, lang, parent, outlines);
+            return;
+        }
+
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            Self::walk_ts_node(child, src, lines, lang, parent, outlines);
+        }
+    }
+
+    fn record_ts_symbol(
+        node: tree_sitter::Node<'_>,
+        override_start_line: Option<usize>,
+        src: &[u8],
+        lines: &[&str],
+        lang: &str,
+        parent: &str,
+        outlines: &mut Vec<SymbolOutline>,
+    ) {
+        let kind_str = node.kind();
+        let name = node
+            .child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("type"))
+            .and_then(|n| n.utf8_text(src).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        if name.is_empty() {
+            return;
+        }
+
+        let start_line = override_start_line.unwrap_or(node.start_position().row + 1);
+        let end_line = (node.end_position().row + 1).max(start_line);
+
+        let def_row = node.start_position().row;
+        let mut sig = lines.get(def_row).copied().unwrap_or("").trim().to_string();
+        if sig.len() > 160 {
+            sig.truncate(157);
+            sig.push_str("...");
+        }
+
+        let normalized_kind = match kind_str {
+            "class_definition" | "class_declaration" => "class",
+            "impl_item" => "impl",
+            "struct_item" => "struct",
+            "enum_item" => "enum",
+            "trait_item" | "interface_declaration" => "trait",
+            "method_definition" | "method_declaration" => "method",
+            _ if !parent.is_empty() => "method",
+            _ => "function",
+        };
+
+        outlines.push(SymbolOutline {
+            name: name.clone(),
+            kind: normalized_kind.to_string(),
+            signature: sig,
+            start_line,
+            end_line,
+            parent: parent.to_string(),
+            docstring: String::new(),
+        });
+
+        // Recurse into class / impl / trait bodies to capture methods with parent scope
+        if matches!(
+            kind_str,
+            "class_definition" | "class_declaration" | "impl_item" | "trait_item"
+        ) {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                Self::walk_ts_node(child, src, lines, lang, &name, outlines);
+            }
         }
     }
 
@@ -386,13 +544,22 @@ impl<'a> SmartCodeChunker<'a> {
             return Vec::new();
         }
 
-        let outlines = if lang == "python" {
-            self.extract_python_outlines(&lines)
-        } else if lang == "markdown" {
-            self.extract_markdown_outlines(&lines)
-        } else {
-            self.extract_brace_outlines(&lines)
-        };
+        let outlines =
+            if let Some(ts_outlines) = Self::extract_treesitter_outlines(&content, &lines, &lang) {
+                if !ts_outlines.is_empty() {
+                    ts_outlines
+                } else if lang == "python" {
+                    self.extract_python_outlines(&lines)
+                } else {
+                    self.extract_brace_outlines(&lines)
+                }
+            } else if lang == "python" {
+                self.extract_python_outlines(&lines)
+            } else if lang == "markdown" {
+                self.extract_markdown_outlines(&lines)
+            } else {
+                self.extract_brace_outlines(&lines)
+            };
 
         if outlines.is_empty() {
             return self.split_range(

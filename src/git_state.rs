@@ -63,6 +63,33 @@ impl GitHeadState {
             format!("{}@{}", self.branch, short_sha)
         }
     }
+
+    /// Returns relative paths of modified/untracked/staged files in the working tree
+    /// for `file_pattern="@changed"`. Returns `None` cleanly on non-Git folders.
+    pub fn changed_files(codebase_root: &Path) -> Option<std::collections::HashSet<String>> {
+        find_dot_git(codebase_root)?;
+        let output = std::process::Command::new("git")
+            .args(["status", "--porcelain", "-uall"])
+            .current_dir(codebase_root)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut set = std::collections::HashSet::new();
+        for line in stdout.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let raw = line[3..].trim().trim_matches('"');
+            let path = raw.split(" -> ").last().unwrap_or(raw).replace('\\', "/");
+            if !path.is_empty() {
+                set.insert(path);
+            }
+        }
+        Some(set)
+    }
 }
 
 /// Walks up at most 5 parent directories to find `.git` (handles subdirectory indexing inside a repo).

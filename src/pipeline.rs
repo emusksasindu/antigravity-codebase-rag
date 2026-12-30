@@ -6,13 +6,28 @@ use crate::graph_store::GraphStore;
 use crate::hybrid::HybridSearcher;
 use crate::lexical::LexicalStore;
 use crate::models::{CodeChunk, FileState, IndexSummary, SearchResult};
+use crate::semantic::SemanticStore;
 use crate::tracker::ProgressiveTracker;
 use crate::watcher::RepoWatcher;
 use rayon::prelude::*;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+fn py_trace_frame_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"File\s+"([^"]+)",\s+line\s+(\d+)"#).unwrap())
+}
+
+fn generic_trace_frame_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:-->\s+|at\s+.*?\(?|\s|^)([A-Za-z0-9_./\\-]+\.(?:rs|py|ts|tsx|js|jsx|go|java|cs|cpp|c)):(\d+)"#).unwrap()
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MetadataBundle {
@@ -25,6 +40,7 @@ pub struct CodebaseRagPipeline {
     pub config: RagConfig,
     pub graph: GraphStore,
     pub lexical: LexicalStore,
+    pub semantic: SemanticStore,
     pub searcher: HybridSearcher,
     pub current_codebase: Option<PathBuf>,
     pub file_states: HashMap<String, FileState>,
@@ -47,6 +63,7 @@ impl CodebaseRagPipeline {
             config,
             graph: GraphStore::new(),
             lexical: LexicalStore::new(),
+            semantic: SemanticStore::new(),
             searcher: HybridSearcher::new(rrf_k),
             current_codebase: None,
             file_states: HashMap::new(),
@@ -119,6 +136,7 @@ impl CodebaseRagPipeline {
         self.file_states = files;
         if loaded && !self.graph.is_empty() {
             self.lexical.build_from_chunks(&self.graph.chunks);
+            self.semantic.build_from_chunks(&self.graph.chunks);
         }
         self.ensure_watcher(&resolved);
         self.current_codebase = Some(resolved);
@@ -230,6 +248,7 @@ impl CodebaseRagPipeline {
 
         self.graph.add_chunks(new_chunks);
         self.lexical.build_from_chunks(&self.graph.chunks);
+        self.semantic.build_from_chunks(&self.graph.chunks);
         self.file_states = new_states;
         self.git_head = current_head;
         self.current_codebase = Some(resolved);
@@ -507,15 +526,37 @@ impl CodebaseRagPipeline {
             return out;
         }
 
-        // 4. Standard Hybrid AST+BM25 Search with `@page:N` cursor & strict inline budget
+        // 3b. Stack-Trace / Compiler-Error Auto-Resolver (`trace:<error>` or auto-detected frames)
+        let trace_input = trimmed.strip_prefix("trace:").unwrap_or(trimmed);
+        let frames = Self::extract_trace_frames(trace_input);
+        if trimmed.starts_with("trace:") || !frames.is_empty() {
+            if let Some(resolved_trace) =
+                self.resolve_trace_frames(&frames, trace_input, codebase_dir, char_budget)
+            {
+                return resolved_trace;
+            }
+        }
+
+        // 4. Standard 3-Way Hybrid (BM25 + AST Graph + 128d Semantic) Search with `@page:N` & `@changed`
         let (clean_q, page) = Self::parse_page_directive(trimmed);
+        let (effective_pat, changed_set) = if file_pattern
+            .map(|p| p.trim().eq_ignore_ascii_case("@changed"))
+            .unwrap_or(false)
+        {
+            (None, GitHeadState::changed_files(codebase_dir))
+        } else {
+            (file_pattern, None)
+        };
+
         let all_results = self.searcher.search(
             &self.graph,
             &self.lexical,
+            &self.semantic,
             &clean_q,
             top_k * page,
             mode,
-            file_pattern,
+            effective_pat,
+            changed_set.as_ref(),
         );
 
         if all_results.is_empty() {
@@ -597,6 +638,109 @@ impl CodebaseRagPipeline {
         }
 
         out
+    }
+
+    fn extract_trace_frames(text: &str) -> Vec<(String, usize)> {
+        let mut frames = Vec::new();
+        let mut seen = HashSet::new();
+
+        for cap in py_trace_frame_regex().captures_iter(text) {
+            if let (Some(f), Some(l)) = (cap.get(1), cap.get(2)) {
+                if let Ok(line_no) = l.as_str().parse::<usize>() {
+                    let norm = f.as_str().replace('\\', "/");
+                    if seen.insert((norm.clone(), line_no)) {
+                        frames.push((norm, line_no));
+                    }
+                }
+            }
+        }
+        for cap in generic_trace_frame_regex().captures_iter(text) {
+            if let (Some(f), Some(l)) = (cap.get(1), cap.get(2)) {
+                if let Ok(line_no) = l.as_str().parse::<usize>() {
+                    let norm = f.as_str().replace('\\', "/");
+                    if seen.insert((norm.clone(), line_no)) {
+                        frames.push((norm, line_no));
+                    }
+                }
+            }
+        }
+        frames
+    }
+
+    fn resolve_trace_frames(
+        &self,
+        frames: &[(String, usize)],
+        _raw: &str,
+        codebase_dir: &Path,
+        char_budget: usize,
+    ) -> Option<String> {
+        if frames.is_empty() {
+            return None;
+        }
+        let mut matched: Vec<(&CodeChunk, usize)> = Vec::new();
+        let mut seen_chunks = HashSet::new();
+
+        for (raw_file, line_no) in frames {
+            let low_target = raw_file.to_ascii_lowercase();
+            for (rel_path, indices) in &self.graph.file_to_indices {
+                let low_rel = rel_path.replace('\\', "/").to_ascii_lowercase();
+                if low_target == low_rel || low_target.ends_with(&format!("/{}", low_rel)) {
+                    for &idx in indices {
+                        let c = &self.graph.chunks[idx];
+                        if *line_no >= c.start_line
+                            && *line_no <= c.end_line
+                            && seen_chunks.insert(c.chunk_id.clone())
+                        {
+                            matched.push((c, *line_no));
+                        }
+                    }
+                }
+            }
+        }
+
+        if matched.is_empty() {
+            return None;
+        }
+
+        let mut out = format!(
+            "### Stack-Trace / Compiler-Error Root-Cause Resolver ({} frame(s) matched)\n\n",
+            matched.len()
+        );
+        for (i, (chunk, line_no)) in matched.iter().enumerate() {
+            let sr = SearchResult {
+                chunk: (*chunk).clone(),
+                score: 1.0,
+                match_badge: format!("[TRACE FRAME L{}]", line_no),
+                risk_banner: BranchInspector::summarize_chunk_risks(chunk, &self.graph),
+            };
+            let block = sr.format_markdown(Some(codebase_dir), i + 1);
+            if out.len() + block.len() > char_budget && i > 0 {
+                out.push_str(&format!(
+                    "- `chunk:{}` → `{}:L{}` (`{}`)\n",
+                    chunk.chunk_id, chunk.file_path, line_no, chunk.scope
+                ));
+            } else {
+                out.push_str(&block);
+                out.push('\n');
+            }
+        }
+
+        // Attach 1-hop callers for root-cause chain
+        let seeds: Vec<&CodeChunk> = matched.iter().map(|(c, _)| *c).collect();
+        let (_, callers) = self
+            .graph
+            .get_graph_neighbors(&seeds, &seen_chunks, 3, &[], "callers");
+        if !callers.is_empty() {
+            out.push_str("#### 🧭 Upstream Callers of Error Frames\n");
+            for (edge, c) in callers {
+                out.push_str(&format!(
+                    "- **Called By** `{}` (uses `{}`) → `chunk:{}` (`{}` L{}-L{})\n",
+                    c.scope, edge, c.chunk_id, c.file_path, c.start_line, c.end_line
+                ));
+            }
+        }
+
+        Some(out)
     }
 
     /// Computes true iterative Graph-RAG PageRank centrality across files using
@@ -708,10 +852,26 @@ impl CodebaseRagPipeline {
             Some(clean_pat.as_str())
         };
 
+        let (effective_pat, changed_set) = if pat_opt
+            .map(|p| p.eq_ignore_ascii_case("@changed"))
+            .unwrap_or(false)
+        {
+            (None, GitHeadState::changed_files(codebase_dir))
+        } else {
+            (pat_opt, None)
+        };
+
         let mut files: Vec<String> = self
             .file_states
             .keys()
-            .filter(|f| HybridSearcher::matches_file_pattern(f, pat_opt))
+            .filter(|f| {
+                if let Some(ref changed) = changed_set {
+                    if !changed.contains(&f.replace('\\', "/")) {
+                        return false;
+                    }
+                }
+                HybridSearcher::matches_file_pattern(f, effective_pat)
+            })
             .cloned()
             .collect();
 
@@ -933,9 +1093,10 @@ impl CodebaseRagPipeline {
         };
 
         Ok(format!(
-            "Codebase RAG Status for `{}`:\n- Status: {}\n- Engine: Rust v2.1 (Pure CPU/RAM Zero-Vector AST + BM25 Graph)\n- Git State: {}\n- Sync Mode: {}\n- Total Source Files: {}\n- Indexed Files in DB: {}\n- Total Chunks: {}\n- Pending Changes -> Added: {}, Modified: {}, Deleted: {}\n- Storage Location: `{}`",
+            "Codebase RAG Status for `{}`:\n- Status: {}\n- Engine: Rust v3.0 (tree-sitter AST + BM25 + Call-Graph + 128d Semantic)\n- Semantic Layer: {}\n- Cache Format: bincode (`chunks.bin`)\n- Git State: {}\n- Sync Mode: {}\n- Total Source Files: {}\n- Indexed Files in DB: {}\n- Total Chunks: {}\n- Pending Changes -> Added: {}, Modified: {}, Deleted: {}\n- Storage Location: `{}`",
             codebase_dir.display(),
             status_label,
+            self.semantic.mode_label(),
             git_label,
             sync_mode,
             scanned.len(),
