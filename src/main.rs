@@ -402,4 +402,93 @@ def handle_request(token: str):
         }
         assert_eq!(cache.len(), 4);
     }
+
+    #[test]
+    fn test_cross_boundary_route_bridge_reseeding() {
+        let tmp = std::env::temp_dir().join(format!("ag_rag_bridge_{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("ag_rag_bridge_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Frontend calls `/api/v1/checkout` with no shared symbol names with backend
+        std::fs::write(
+            tmp.join("frontend.ts"),
+            "export async function submitCart() {\n  return fetch('/api/v1/checkout');\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("backend.py"),
+            "@app.post('/api/v1/checkout')\ndef create_invoice():\n    return {'ok': True}\n",
+        )
+        .unwrap();
+
+        let cfg = RagConfig {
+            global_cache_dir: cache_dir.clone(),
+            ..Default::default()
+        };
+        let mut pipe = CodebaseRagPipeline::new(cfg);
+        pipe.index_codebase(&tmp, true, None, None).unwrap();
+
+        // Searching only for frontend symbol `submitCart` should pull backend via `/api/v1/checkout` bridge!
+        let out = pipe
+            .search_formatted("submitCart", &tmp, 5, "hybrid", None)
+            .unwrap();
+        assert!(out.contains("submitCart"));
+        assert!(out.contains("[BRIDGE via /api/v1/checkout]"));
+        assert!(out.contains("create_invoice"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_pagerank_surfaces_core_dependency_first() {
+        let tmp = std::env::temp_dir().join(format!("ag_rag_pr_{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("ag_rag_pr_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // `core_db.py` is small (1 function) but imported & called by 3 other files
+        std::fs::write(tmp.join("core_db.py"), "def run_sql():\n    return []\n").unwrap();
+        std::fs::write(
+            tmp.join("svc_a.py"),
+            "from core_db import run_sql\ndef a1():\n    return run_sql()\ndef a2():\n    return 1\ndef a3():\n    return 2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("svc_b.py"),
+            "from core_db import run_sql\ndef b1():\n    return run_sql()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("svc_c.py"),
+            "from core_db import run_sql\ndef c1():\n    return run_sql()\n",
+        )
+        .unwrap();
+
+        let cfg = RagConfig {
+            global_cache_dir: cache_dir.clone(),
+            ..Default::default()
+        };
+        let mut pipe = CodebaseRagPipeline::new(cfg);
+        pipe.index_codebase(&tmp, true, None, None).unwrap();
+
+        let files: Vec<String> = pipe.file_states.keys().cloned().collect();
+        let pr = pipe.compute_file_pagerank(&files);
+        let core_rank = pr.get("core_db.py").copied().unwrap_or(0.0);
+        let svc_a_rank = pr.get("svc_a.py").copied().unwrap_or(0.0);
+        assert!(
+            core_rank > svc_a_rank,
+            "core_db.py ({}) should outrank svc_a.py ({})",
+            core_rank,
+            svc_a_rank
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
 }

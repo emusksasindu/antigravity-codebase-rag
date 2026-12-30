@@ -231,7 +231,19 @@ impl<'a> SmartCodeChunker<'a> {
                     sig.truncate(157);
                     sig.push_str("...");
                 }
-                raw_defs.push((idx + 1, indent, kind, name, parent, sig));
+                // Walk upward to include immediately preceding @decorator lines with matching indent
+                let mut deco_start = idx;
+                while deco_start > 0 {
+                    let prev_line = lines[deco_start - 1];
+                    let prev_trim = prev_line.trim();
+                    let prev_indent = prev_line.len() - prev_line.trim_start().len();
+                    if prev_trim.starts_with('@') && prev_indent == indent {
+                        deco_start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                raw_defs.push((deco_start + 1, indent, kind, name, parent, sig));
             }
         }
 

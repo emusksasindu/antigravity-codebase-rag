@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 type NeighborEdge<'a> = (String, &'a CodeChunk);
 type BfsNode = (usize, usize, Option<(String, usize)>);
 
-#[allow(dead_code)]
 fn route_token_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -309,7 +308,6 @@ impl GraphStore {
         (confirmed, bridges)
     }
 
-    #[allow(dead_code)]
     pub fn extract_bridge_tokens(
         &self,
         seed_chunks: &[&CodeChunk],

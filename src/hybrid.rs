@@ -200,6 +200,41 @@ impl HybridSearcher {
             }
         }
 
+        // Cross-Boundary Bridge Re-Seeding:
+        // Extract high-signal API routes / event keys (e.g. "/api/v1/orders", "event:paid")
+        // from top seed chunks and pull matching counterparts across invisible boundaries
+        // (e.g. frontend fetch -> backend route handler).
+        let seed_chunk_refs: Vec<&CodeChunk> = seed_indices
+            .iter()
+            .filter_map(|&i| graph.chunks.get(i))
+            .collect();
+        let bridge_tokens = graph.extract_bridge_tokens(&seed_chunk_refs, 4);
+        let mut cross_boundary_added = 0usize;
+        for token in &bridge_tokens {
+            if cross_boundary_added >= 2 {
+                break;
+            }
+            for (idx, candidate) in graph.chunks.iter().enumerate() {
+                if seen.contains(&idx) || !filter_fn(idx) {
+                    continue;
+                }
+                if candidate.raw_code.contains(token.as_str()) {
+                    seen.insert(idx);
+                    let risk_banner = BranchInspector::summarize_chunk_risks(candidate, graph);
+                    results.push(SearchResult {
+                        chunk: candidate.clone(),
+                        score: 0.045,
+                        match_badge: format!("[BRIDGE via {}]", token),
+                        risk_banner,
+                    });
+                    cross_boundary_added += 1;
+                    if cross_boundary_added >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+
         // Re-sort so [CONFIRMED PATH] and [BRIDGE] stay prioritized while preserving score order
         results.sort_by(|a, b| b.score.total_cmp(&a.score));
         results.truncate(top_k * 2);

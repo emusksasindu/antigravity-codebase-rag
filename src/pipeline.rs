@@ -599,6 +599,99 @@ impl CodebaseRagPipeline {
         out
     }
 
+    /// Computes true iterative Graph-RAG PageRank centrality across files using
+    /// cross-file symbol calls and imports (damping = 0.85, 20 iterations).
+    pub fn compute_file_pagerank(&self, rel_files: &[String]) -> HashMap<String, f64> {
+        let n = rel_files.len();
+        if n == 0 {
+            return HashMap::new();
+        }
+        let file_to_idx: HashMap<&str, usize> = rel_files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.as_str(), i))
+            .collect();
+
+        // Build directed adjacency list: caller_file -> set of callee_file indices
+        let mut out_edges: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+        for (src_idx, rel) in rel_files.iter().enumerate() {
+            let Some(chunk_indices) = self.graph.file_to_indices.get(rel) else {
+                continue;
+            };
+            for &ci in chunk_indices {
+                let chunk = &self.graph.chunks[ci];
+                for call in &chunk.calls {
+                    let low = call.to_ascii_lowercase();
+                    if let Some(target_chunks) = self.graph.symbol_to_indices.get(&low) {
+                        for &tc in target_chunks {
+                            let target_file = self.graph.chunks[tc].file_path.as_str();
+                            if let Some(&dst_idx) = file_to_idx.get(target_file) {
+                                if dst_idx != src_idx {
+                                    out_edges[src_idx].insert(dst_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+                for imp in &chunk.imports {
+                    let stem = imp
+                        .rsplit(['.', ':', '/'])
+                        .next()
+                        .unwrap_or(imp)
+                        .to_ascii_lowercase();
+                    if stem.len() < 2 {
+                        continue;
+                    }
+                    for (dst_idx, cand) in rel_files.iter().enumerate() {
+                        if dst_idx == src_idx {
+                            continue;
+                        }
+                        let cand_stem = Path::new(cand)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if cand_stem == stem {
+                            out_edges[src_idx].insert(dst_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        let d = 0.85_f64;
+        let inv_n = 1.0 / (n as f64);
+        let mut ranks = vec![inv_n; n];
+
+        for _ in 0..20 {
+            let mut next = vec![(1.0 - d) * inv_n; n];
+            let mut dangling_sum = 0.0;
+            for (u, edges) in out_edges.iter().enumerate() {
+                if edges.is_empty() {
+                    dangling_sum += ranks[u];
+                } else {
+                    let share = d * ranks[u] / (edges.len() as f64);
+                    for &v in edges {
+                        next[v] += share;
+                    }
+                }
+            }
+            if dangling_sum > 0.0 {
+                let leak = d * dangling_sum * inv_n;
+                for r in &mut next {
+                    *r += leak;
+                }
+            }
+            ranks = next;
+        }
+
+        rel_files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.clone(), ranks[i]))
+            .collect()
+    }
+
     pub fn get_repo_map(
         &mut self,
         codebase_dir: &Path,
@@ -622,21 +715,12 @@ impl CodebaseRagPipeline {
             .cloned()
             .collect();
 
-        // Rank files by symbol/call centrality (fast PageRank-style score)
+        // Rank files by true Cross-File Dependency PageRank centrality
+        let pagerank = self.compute_file_pagerank(&files);
         files.sort_by(|a, b| {
-            let score_a = self
-                .graph
-                .file_to_indices
-                .get(a)
-                .map(|v| v.len())
-                .unwrap_or(0);
-            let score_b = self
-                .graph
-                .file_to_indices
-                .get(b)
-                .map(|v| v.len())
-                .unwrap_or(0);
-            score_b.cmp(&score_a).then_with(|| a.cmp(b))
+            let ra = pagerank.get(a).copied().unwrap_or(0.0);
+            let rb = pagerank.get(b).copied().unwrap_or(0.0);
+            rb.total_cmp(&ra).then_with(|| a.cmp(b))
         });
 
         let total_files = files.len();
