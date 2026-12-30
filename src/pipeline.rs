@@ -1,0 +1,738 @@
+use crate::branch_inspector::BranchInspector;
+use crate::chunker::SmartCodeChunker;
+use crate::config::RagConfig;
+use crate::graph_store::GraphStore;
+use crate::hybrid::HybridSearcher;
+use crate::lexical::LexicalStore;
+use crate::models::{CodeChunk, FileState, IndexSummary, SearchResult};
+use crate::tracker::ProgressiveTracker;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub struct CodebaseRagPipeline {
+    pub config: RagConfig,
+    pub graph: GraphStore,
+    pub lexical: LexicalStore,
+    pub searcher: HybridSearcher,
+    pub current_codebase: Option<PathBuf>,
+    pub file_states: HashMap<String, FileState>,
+}
+
+impl Default for CodebaseRagPipeline {
+    fn default() -> Self {
+        Self::new(RagConfig::default())
+    }
+}
+
+impl CodebaseRagPipeline {
+    pub fn new(config: RagConfig) -> Self {
+        let rrf_k = config.rrf_k;
+        Self {
+            config,
+            graph: GraphStore::new(),
+            lexical: LexicalStore::new(),
+            searcher: HybridSearcher::new(rrf_k),
+            current_codebase: None,
+            file_states: HashMap::new(),
+        }
+    }
+
+    fn load_metadata(storage_dir: &Path) -> HashMap<String, FileState> {
+        let path = storage_dir.join("metadata.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => return HashMap::new(),
+        };
+        serde_json::from_slice::<HashMap<String, FileState>>(&bytes).unwrap_or_default()
+    }
+
+    fn save_metadata(&self, storage_dir: &Path) -> anyhow::Result<()> {
+        let path = storage_dir.join("metadata.json");
+        let tmp = storage_dir.join("metadata.json.tmp");
+        let json = serde_json::to_vec(&self.file_states)?;
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    pub fn load_index(&mut self, codebase_dir: &Path) -> bool {
+        let resolved = codebase_dir
+            .canonicalize()
+            .unwrap_or_else(|_| codebase_dir.to_path_buf());
+        let Ok(storage_dir) = self.config.resolve_storage_dir(&resolved) else {
+            return false;
+        };
+
+        self.graph = GraphStore::new();
+        self.lexical = LexicalStore::new();
+        self.file_states.clear();
+
+        let loaded = self.graph.load(&storage_dir);
+        self.file_states = Self::load_metadata(&storage_dir);
+        if loaded && !self.graph.is_empty() {
+            self.lexical.build_from_chunks(&self.graph.chunks);
+        }
+        self.current_codebase = Some(resolved);
+        loaded
+    }
+
+    pub fn index_codebase(
+        &mut self,
+        codebase_dir: &Path,
+        force_full: bool,
+        file_pattern: Option<&str>,
+        max_files: Option<usize>,
+    ) -> anyhow::Result<IndexSummary> {
+        let t0 = Instant::now();
+        let resolved = codebase_dir
+            .canonicalize()
+            .unwrap_or_else(|_| codebase_dir.to_path_buf());
+        let storage_dir = self.config.resolve_storage_dir(&resolved)?;
+
+        if force_full {
+            self.graph = GraphStore::new();
+            self.lexical = LexicalStore::new();
+            self.file_states.clear();
+        } else if self.current_codebase.as_deref() != Some(resolved.as_path()) {
+            self.load_index(&resolved);
+        }
+
+        let tracker = ProgressiveTracker::new(&resolved, &self.config);
+        let mut scanned = tracker.scan_codebase_files();
+        if let Some(pat) = file_pattern.filter(|p| !p.trim().is_empty()) {
+            scanned.retain(|p| {
+                let rel = tracker.to_rel_path(p);
+                HybridSearcher::matches_file_pattern(&rel, Some(pat))
+            });
+        }
+        if let Some(limit) = max_files {
+            if limit > 0 && scanned.len() > limit {
+                scanned.truncate(limit);
+            }
+        }
+
+        let (report, new_states) = tracker.detect_changes(&self.file_states, &scanned);
+        if !force_full && !report.has_changes() && !self.graph.is_empty() {
+            self.current_codebase = Some(resolved);
+            return Ok(IndexSummary {
+                added_files: 0,
+                modified_files: 0,
+                deleted_files: 0,
+                unchanged_files: report.unchanged.len(),
+                total_files: self.file_states.len(),
+                total_chunks: self.graph.len(),
+                duration_secs: t0.elapsed().as_secs_f64(),
+                up_to_date: true,
+            });
+        }
+
+        let stale_files: HashSet<String> = report
+            .modified
+            .iter()
+            .chain(report.deleted.iter())
+            .cloned()
+            .collect();
+        self.graph.remove_chunks_for_files(&stale_files);
+
+        let files_to_chunk: Vec<String> = report
+            .added
+            .iter()
+            .chain(report.modified.iter())
+            .cloned()
+            .collect();
+
+        // Parallel AST/structural chunking across all CPU cores via rayon
+        let chunker = SmartCodeChunker::new(&self.config);
+        let new_chunks: Vec<CodeChunk> = files_to_chunk
+            .par_iter()
+            .flat_map(|rel| {
+                let full = resolved.join(rel);
+                chunker.chunk_file(&full, rel)
+            })
+            .collect();
+
+        self.graph.add_chunks(new_chunks);
+        self.lexical.build_from_chunks(&self.graph.chunks);
+        self.file_states = new_states;
+        self.current_codebase = Some(resolved);
+
+        self.graph.save(&storage_dir)?;
+        self.save_metadata(&storage_dir)?;
+
+        Ok(IndexSummary {
+            added_files: report.added.len(),
+            modified_files: report.modified.len(),
+            deleted_files: report.deleted.len(),
+            unchanged_files: report.unchanged.len(),
+            total_files: self.file_states.len(),
+            total_chunks: self.graph.len(),
+            duration_secs: t0.elapsed().as_secs_f64(),
+            up_to_date: false,
+        })
+    }
+
+    pub fn ensure_ready_and_synced(&mut self, codebase_dir: &Path) -> anyhow::Result<()> {
+        let resolved = codebase_dir
+            .canonicalize()
+            .unwrap_or_else(|_| codebase_dir.to_path_buf());
+        if self.current_codebase.as_deref() != Some(resolved.as_path()) || self.graph.is_empty() {
+            let loaded = self.load_index(&resolved);
+            if !loaded || self.graph.is_empty() {
+                self.index_codebase(&resolved, false, None, None)?;
+                return Ok(());
+            }
+        }
+        // Quick progressive sync
+        let _ = self.index_codebase(&resolved, false, None, None);
+        Ok(())
+    }
+
+    fn parse_page_directive(text: &str) -> (String, usize) {
+        let mut page = 1usize;
+        let mut parts = Vec::new();
+        for tok in text.split_whitespace() {
+            if let Some(p_str) = tok.strip_prefix("@page:") {
+                if let Ok(p) = p_str.parse::<usize>() {
+                    page = p.max(1);
+                    continue;
+                }
+            }
+            parts.push(tok);
+        }
+        (parts.join(" "), page)
+    }
+
+    fn parse_graph_directives(text: &str) -> (String, Vec<String>, String) {
+        let mut intent = Vec::new();
+        let mut direction = "both".to_string();
+        let mut parts = Vec::new();
+        for tok in text.split_whitespace() {
+            if let Some(val) = tok.strip_prefix("@intent=") {
+                for t in val.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    if t.len() >= 2 {
+                        intent.push(t.to_ascii_lowercase());
+                    }
+                }
+            } else if let Some(val) = tok.strip_prefix("@dir=") {
+                let v = val.to_ascii_lowercase();
+                if matches!(v.as_str(), "calls" | "callers" | "both") {
+                    direction = v;
+                }
+            } else {
+                parts.push(tok);
+            }
+        }
+        (parts.join(" "), intent, direction)
+    }
+
+    pub fn search_formatted(
+        &mut self,
+        query: &str,
+        codebase_dir: &Path,
+        top_k: usize,
+        mode: &str,
+        file_pattern: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.ensure_ready_and_synced(codebase_dir)?;
+
+        // Batch query support: `ConceptA || ConceptB`
+        if query.contains("||") {
+            let sub_queries: Vec<&str> = query
+                .split("||")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut combined = String::new();
+            let per_q_budget = self.config.inline_char_budget / sub_queries.len().max(1);
+            for (i, sq) in sub_queries.iter().enumerate() {
+                if i > 0 {
+                    combined.push_str("\n---\n\n");
+                }
+                let res = self.search_single(
+                    sq,
+                    codebase_dir,
+                    top_k.min(3),
+                    mode,
+                    file_pattern,
+                    per_q_budget,
+                );
+                combined.push_str(&res);
+            }
+            return Ok(combined);
+        }
+
+        Ok(self.search_single(
+            query,
+            codebase_dir,
+            top_k,
+            mode,
+            file_pattern,
+            self.config.inline_char_budget,
+        ))
+    }
+
+    fn search_single(
+        &self,
+        raw_query: &str,
+        codebase_dir: &Path,
+        top_k: usize,
+        mode: &str,
+        file_pattern: Option<&str>,
+        char_budget: usize,
+    ) -> String {
+        let trimmed = raw_query.trim();
+
+        // 1. Direct O(1) RAM chunk jump: `chunk:<chunk_id>`
+        if let Some(cid) = trimmed.strip_prefix("chunk:") {
+            let cid = cid.trim();
+            if let Some(chunk) = self.graph.get_chunk_by_id(cid) {
+                let risk = BranchInspector::summarize_chunk_risks(chunk, &self.graph);
+                let sr = SearchResult {
+                    chunk: chunk.clone(),
+                    score: 1.0,
+                    match_badge: "[DIRECT CHUNK]".to_string(),
+                    risk_banner: risk,
+                };
+                return format!(
+                    "### Direct In-Memory Chunk (`{}`)\n\n{}",
+                    cid,
+                    sr.format_markdown(Some(codebase_dir), 1)
+                );
+            }
+            return format!("Chunk `{}` not found in in-memory index.", cid);
+        }
+
+        // 2. 1-Hop Call-Graph ego-network jump: `graph:<Symbol> [@intent=...] [@dir=...]`
+        if let Some(rest) = trimmed.strip_prefix("graph:") {
+            let (sym, intent, dir) = Self::parse_graph_directives(rest.trim());
+            let (exact, partial) = self.graph.lookup_symbol_chunks(&sym);
+            let seeds = if !exact.is_empty() { exact } else { partial };
+            if seeds.is_empty() {
+                return format!("No symbol `{}` found in Call-Graph.", sym);
+            }
+            let exclude: HashSet<String> = seeds.iter().map(|c| c.chunk_id.clone()).collect();
+            let (callees, callers) = self
+                .graph
+                .get_graph_neighbors(&seeds, &exclude, top_k, &intent, &dir);
+
+            let mut out = format!("### 1-Hop Call-Graph for `{}` (dir=`{}`)\n\n", sym, dir);
+            let mut rank = 1;
+            for (edge, c) in callees {
+                let sr = SearchResult {
+                    chunk: c.clone(),
+                    score: 1.0,
+                    match_badge: format!("[CALLS: {}]", edge),
+                    risk_banner: BranchInspector::summarize_chunk_risks(c, &self.graph),
+                };
+                let block = sr.format_markdown(Some(codebase_dir), rank);
+                if out.len() + block.len() > char_budget && rank > 1 {
+                    out.push_str(&format!(
+                        "- `chunk:{}` ({} L{}-L{})\n",
+                        c.chunk_id, c.file_path, c.start_line, c.end_line
+                    ));
+                } else {
+                    out.push_str(&block);
+                    out.push('\n');
+                }
+                rank += 1;
+            }
+            for (edge, c) in callers {
+                let sr = SearchResult {
+                    chunk: c.clone(),
+                    score: 0.9,
+                    match_badge: format!("[CALLED BY via {}]", edge),
+                    risk_banner: BranchInspector::summarize_chunk_risks(c, &self.graph),
+                };
+                let block = sr.format_markdown(Some(codebase_dir), rank);
+                if out.len() + block.len() > char_budget && rank > 1 {
+                    out.push_str(&format!(
+                        "- `chunk:{}` ({} L{}-L{})\n",
+                        c.chunk_id, c.file_path, c.start_line, c.end_line
+                    ));
+                } else {
+                    out.push_str(&block);
+                    out.push('\n');
+                }
+                rank += 1;
+            }
+            return out;
+        }
+
+        // 3. Planned Multi-Hop Traversal: `plan:<SymA -> SymB -> SymC>`
+        if let Some(rest) = trimmed.strip_prefix("plan:") {
+            let (plan_q, intent, dir) = Self::parse_graph_directives(rest.trim());
+            let (hits, trace) = self
+                .graph
+                .execute_planned_traversal(&plan_q, 2, &intent, &dir);
+            let mut out = format!(
+                "### Planned Graph Traversal (`{}`)\n- Trace: {}\n\n",
+                plan_q,
+                trace.join(" → ")
+            );
+            for (idx, (badge, c)) in hits.into_iter().enumerate() {
+                let sr = SearchResult {
+                    chunk: c.clone(),
+                    score: 1.0 - (idx as f64) * 0.05,
+                    match_badge: badge,
+                    risk_banner: BranchInspector::summarize_chunk_risks(c, &self.graph),
+                };
+                let block = sr.format_markdown(Some(codebase_dir), idx + 1);
+                if out.len() + block.len() > char_budget && idx > 0 {
+                    out.push_str(&format!(
+                        "- `chunk:{}` → `{}` (L{}-L{})\n",
+                        c.chunk_id, c.file_path, c.start_line, c.end_line
+                    ));
+                } else {
+                    out.push_str(&block);
+                    out.push('\n');
+                }
+            }
+            return out;
+        }
+
+        // 4. Standard Hybrid AST+BM25 Search with `@page:N` cursor & strict inline budget
+        let (clean_q, page) = Self::parse_page_directive(trimmed);
+        let all_results = self.searcher.search(
+            &self.graph,
+            &self.lexical,
+            &clean_q,
+            top_k * page,
+            mode,
+            file_pattern,
+        );
+
+        if all_results.is_empty() {
+            return format!("No matches found for `{}`.", clean_q);
+        }
+
+        let start_idx = (page - 1) * top_k;
+        let slice = if start_idx < all_results.len() {
+            &all_results[start_idx..]
+        } else {
+            &[]
+        };
+
+        let mut out = format!(
+            "### Code Search Results ({} matches for `{}`{})\n\n",
+            slice.len().min(top_k),
+            clean_q,
+            if page > 1 {
+                format!(" [Page {}]", page)
+            } else {
+                String::new()
+            }
+        );
+
+        let mut shown = Vec::new();
+        let mut overflow = Vec::new();
+
+        for (i, sr) in slice.iter().take(top_k).enumerate() {
+            let block = sr.format_markdown(Some(codebase_dir), start_idx + i + 1);
+            if out.len() + block.len() <= char_budget || shown.is_empty() {
+                out.push_str(&block);
+                out.push('\n');
+                shown.push(sr);
+            } else {
+                overflow.push(sr);
+            }
+        }
+
+        if !overflow.is_empty() {
+            out.push_str(&format!(
+                "#### 📌 Overflow Matches (Inline Budget Reached — Run `query=\"chunk:<id>\"` or `query=\"{} @page:{}\"`)\n",
+                clean_q,
+                page + 1
+            ));
+            for sr in &overflow {
+                out.push_str(&format!(
+                    "- `chunk:{}` → `{}` (L{}-L{}) `{}` [Score: {:.4}]\n",
+                    sr.chunk.chunk_id,
+                    sr.chunk.file_path,
+                    sr.chunk.start_line,
+                    sr.chunk.end_line,
+                    sr.chunk.scope,
+                    sr.score
+                ));
+            }
+            out.push('\n');
+        }
+
+        // 1-Hop Next Graph Hops footer
+        let seed_chunks: Vec<&CodeChunk> = shown.iter().map(|r| &r.chunk).collect();
+        let exclude: HashSet<String> = shown.iter().map(|r| r.chunk.chunk_id.clone()).collect();
+        let (callees, callers) =
+            self.graph
+                .get_graph_neighbors(&seed_chunks, &exclude, 3, &[], "both");
+        if !callees.is_empty() || !callers.is_empty() {
+            out.push_str("#### 🧭 Next Graph Hops (1-Hop Call-Graph Pointers)\n");
+            for (edge, c) in callees.into_iter().take(3) {
+                out.push_str(&format!(
+                    "- **Calls** `{}` → `chunk:{}` (`{}` L{}-L{})\n",
+                    edge, c.chunk_id, c.file_path, c.start_line, c.end_line
+                ));
+            }
+            for (edge, c) in callers.into_iter().take(3) {
+                out.push_str(&format!(
+                    "- **Called By** `{}` (uses `{}`) → `chunk:{}` (`{}` L{}-L{})\n",
+                    c.scope, edge, c.chunk_id, c.file_path, c.start_line, c.end_line
+                ));
+            }
+        }
+
+        out
+    }
+
+    pub fn get_repo_map(
+        &mut self,
+        codebase_dir: &Path,
+        file_pattern: Option<&str>,
+        max_files: usize,
+    ) -> anyhow::Result<String> {
+        self.ensure_ready_and_synced(codebase_dir)?;
+        let (clean_pat, page) = file_pattern
+            .map(Self::parse_page_directive)
+            .unwrap_or_else(|| (String::new(), 1));
+        let pat_opt = if clean_pat.is_empty() {
+            None
+        } else {
+            Some(clean_pat.as_str())
+        };
+
+        let mut files: Vec<String> = self
+            .file_states
+            .keys()
+            .filter(|f| HybridSearcher::matches_file_pattern(f, pat_opt))
+            .cloned()
+            .collect();
+
+        // Rank files by symbol/call centrality (fast PageRank-style score)
+        files.sort_by(|a, b| {
+            let score_a = self
+                .graph
+                .file_to_indices
+                .get(a)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let score_b = self
+                .graph
+                .file_to_indices
+                .get(b)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            score_b.cmp(&score_a).then_with(|| a.cmp(b))
+        });
+
+        let total_files = files.len();
+        let resolved = codebase_dir
+            .canonicalize()
+            .unwrap_or_else(|_| codebase_dir.to_path_buf());
+        let repo_name = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("codebase");
+
+        let mut out = format!(
+            "### Repository Structural Map for `{}` ({} files{})\n\n",
+            repo_name,
+            total_files,
+            if page > 1 {
+                format!(" [Page {}]", page)
+            } else {
+                String::new()
+            }
+        );
+
+        let chunker = SmartCodeChunker::new(&self.config);
+        let skip = (page - 1) * 5;
+
+        for (shown, rel) in files.iter().skip(skip).take(max_files).enumerate() {
+            let full = resolved.join(rel);
+            let line_count = std::fs::read_to_string(&full)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            let abs_str = full.to_string_lossy();
+            let cleaned = abs_str
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&abs_str)
+                .replace('\\', "/");
+
+            let mut entry = format!(
+                "- **[{}](file:///{})** ({} lines)\n",
+                rel, cleaned, line_count
+            );
+            for o in chunker.extract_file_outline(&full, rel) {
+                let indent = if o.parent.is_empty() { "  " } else { "    " };
+                let doc = if o.docstring.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — *{}*", o.docstring)
+                };
+                entry.push_str(&format!(
+                    "{}- [L{}-L{}](file:///{}#L{}-L{}) `{}`{}\n",
+                    indent,
+                    o.start_line,
+                    o.end_line,
+                    cleaned,
+                    o.start_line,
+                    o.end_line,
+                    o.signature,
+                    doc
+                ));
+            }
+
+            if out.len() + entry.len() > self.config.inline_char_budget && shown > 0 {
+                let remaining = total_files.saturating_sub(skip + shown);
+                out.push_str(&format!(
+                    "\n#### 🧭 Next Repo Map Hops ({} more files — Run `file_pattern=\"@page:{}\"` or filter by file)\n",
+                    remaining,
+                    page + 1
+                ));
+                break;
+            }
+            out.push_str(&entry);
+        }
+
+        Ok(out)
+    }
+
+    pub fn lookup_symbol(
+        &mut self,
+        symbol_name: &str,
+        codebase_dir: &Path,
+        include_usages: bool,
+    ) -> anyhow::Result<String> {
+        self.ensure_ready_and_synced(codebase_dir)?;
+        let (exact, partial) = self.graph.lookup_symbol_chunks(symbol_name);
+        let defs = if !exact.is_empty() { exact } else { partial };
+
+        let mut out = format!("### Symbol Lookup: `{}`\n\n", symbol_name);
+        if defs.is_empty() {
+            out.push_str("No exact or partial definitions found in AST index.\n");
+        } else {
+            out.push_str(&format!("#### Definitions ({})\n", defs.len()));
+            for (i, c) in defs.iter().take(4).enumerate() {
+                let sr = SearchResult {
+                    chunk: (*c).clone(),
+                    score: 1.0,
+                    match_badge: "[DEFINITION]".to_string(),
+                    risk_banner: BranchInspector::summarize_chunk_risks(c, &self.graph),
+                };
+                out.push_str(&sr.format_markdown(Some(codebase_dir), i + 1));
+                out.push('\n');
+            }
+        }
+
+        if include_usages {
+            let short = symbol_name
+                .rsplit_once('.')
+                .map(|(_, s)| s)
+                .unwrap_or(symbol_name);
+            let low = short.to_ascii_lowercase();
+            let mut usages = Vec::new();
+            if let Some(indices) = self.graph.call_to_indices.get(&low) {
+                for &idx in indices.iter().take(25) {
+                    let c = &self.graph.chunks[idx];
+                    for (offset, line) in c.raw_code.lines().enumerate() {
+                        let t = line.trim();
+                        if t.starts_with('#') || t.starts_with("//") {
+                            continue;
+                        }
+                        if line.contains(short) {
+                            usages.push((
+                                c.file_path.clone(),
+                                c.start_line + offset,
+                                t.chars().take(100).collect::<String>(),
+                                c.chunk_id.clone(),
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            out.push_str(&format!("\n#### Usages ({})\n", usages.len()));
+            for (fp, ln, preview, cid) in usages.into_iter().take(20) {
+                out.push_str(&format!(
+                    "- `{}:L{}` — `{}` (`chunk:{}`)\n",
+                    fp, ln, preview, cid
+                ));
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub fn inspect_branches(
+        &mut self,
+        symbol_name: &str,
+        file_path: Option<&str>,
+        codebase_dir: &Path,
+    ) -> anyhow::Result<String> {
+        self.ensure_ready_and_synced(codebase_dir)?;
+
+        if let Some(fp) = file_path.filter(|s| !s.trim().is_empty()) {
+            let full = if Path::new(fp).is_absolute() {
+                PathBuf::from(fp)
+            } else {
+                codebase_dir.join(fp)
+            };
+            if let Ok(content) = std::fs::read_to_string(&full) {
+                let res = BranchInspector::inspect(&content, symbol_name, fp, Some(&self.graph), 0);
+                return Ok(res.format_report());
+            }
+        }
+
+        let (exact, partial) = self.graph.lookup_symbol_chunks(symbol_name);
+        let target = exact.first().or_else(|| partial.first());
+        let Some(chunk) = target else {
+            return Ok(format!(
+                "Symbol `{}` not found in codebase index. Pass `file_path` to inspect directly.",
+                symbol_name
+            ));
+        };
+
+        let res = BranchInspector::inspect(
+            &chunk.raw_code,
+            symbol_name,
+            &chunk.file_path,
+            Some(&self.graph),
+            chunk.start_line.saturating_sub(1),
+        );
+        Ok(res.format_report())
+    }
+
+    pub fn status(&mut self, codebase_dir: &Path) -> anyhow::Result<String> {
+        let resolved = codebase_dir
+            .canonicalize()
+            .unwrap_or_else(|_| codebase_dir.to_path_buf());
+        let storage_dir = self.config.resolve_storage_dir(&resolved)?;
+        if self.current_codebase.as_deref() != Some(resolved.as_path()) {
+            self.load_index(&resolved);
+        }
+        let tracker = ProgressiveTracker::new(&resolved, &self.config);
+        let scanned = tracker.scan_codebase_files();
+        let (report, _) = tracker.detect_changes(&self.file_states, &scanned);
+
+        let status_label = if self.graph.is_empty() {
+            "[NOT INDEXED]"
+        } else if report.has_changes() {
+            "[PENDING CHANGES]"
+        } else {
+            "[IN SYNC]"
+        };
+
+        Ok(format!(
+            "Codebase RAG Status for `{}`:\n- Status: {}\n- Engine: Rust v2.0 (Pure CPU/RAM Zero-Vector AST + BM25 Graph)\n- Total Source Files: {}\n- Indexed Files in DB: {}\n- Total Chunks: {}\n- Pending Changes -> Added: {}, Modified: {}, Deleted: {}\n- Storage Location: `{}`",
+            codebase_dir.display(),
+            status_label,
+            scanned.len(),
+            self.file_states.len(),
+            self.graph.len(),
+            report.added.len(),
+            report.modified.len(),
+            report.deleted.len(),
+            storage_dir.display()
+        ))
+    }
+}

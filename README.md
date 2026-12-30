@@ -1,6 +1,38 @@
 # Antigravity Codebase RAG 🚀
 
-Ultra-fast, **Zero-Vector Pure CPU/RAM** AST, Control-Flow Graph (CFG), Call-Graph, and BM25 Codebase Intelligence Pipeline built for **Google Antigravity** (`google-antigravity`) and multi-agent coding harnesses.
+Ultra-fast, **Zero-Vector Pure CPU/RAM** AST, Control-Flow Graph (CFG), Call-Graph, and BM25 Codebase Intelligence Pipeline built for **Google Antigravity** (`google-antigravity`) and multi-agent coding harnesses — now powered by a **Native Rust Engine (`3.14 MB` single binary, 15x–25x faster than Python)**.
+
+---
+
+## ⚡ Native Rust Engine Benchmark (Python v1 vs Rust v2)
+
+Measured head-to-head on `antigravity-codebase-rag` (Windows 11 x64, `cargo build --release` single binary `3.14 MB`, zero Python/venv runtime required):
+
+| Operation | Python v1 (`.venv`) | Rust v2 (`antigravity-codebase-rag.exe`) | Speedup |
+| :--- | :---: | :---: | :---: |
+| **Full Force Re-Index** | `2,349.02 ms` | **`153.58 ms`** | **15.3x faster** |
+| **Progressive Sync (Up-to-date)** | `987.41 ms` | **`47.56 ms`** | **20.8x faster** |
+| **Hybrid AST + BM25 Search** | `975.32 ms` | **`51.82 ms`** | **18.8x faster** |
+| **Structural Repo Map** | `886.99 ms` | **`46.06 ms`** | **19.3x faster** |
+| **O(1) Symbol Lookup** | `956.13 ms` | **`38.33 ms`** | **24.9x faster** |
+| **Status Check** | `778.04 ms` | **`40.34 ms`** | **19.3x faster** |
+| **MCP 3-Call Stdio Session** (`initialize` + `tools/list` + `status`) | `~1,000+ ms` | **`25.70 ms`** | **~40x faster** |
+
+### Quick Build & Run (Rust)
+```powershell
+# Build optimized native binary (3.14 MB)
+cargo build --release
+
+# Start MCP stdio server directly (scripts/run_mcp.bat auto-detects this binary!)
+.\target\release\antigravity-codebase-rag.exe mcp
+
+# CLI usage
+.\target\release\antigravity-codebase-rag.exe index . --force
+.\target\release\antigravity-codebase-rag.exe search "HybridSearcher" --path .
+.\target\release\antigravity-codebase-rag.exe map .
+.\target\release\antigravity-codebase-rag.exe symbol BranchInspector --path .
+.\target\release\antigravity-codebase-rag.exe inspect inspect --path .
+```
 
 ---
 
