@@ -236,6 +236,20 @@ fn tool_definitions() -> Value {
                     "file_pattern": { "type": "string", "default": "" }
                 }
             }
+        },
+        {
+            "name": "codebase_rag_trace_flow",
+            "description": "Pre-Test X-Ray Flow, Contract & Blast-Radius Simulator. Traces forward data/execution flow to terminal DB/HTTP/File/Event sinks, computes upstream blast radius (impacted callers & entrypoints), catches static contract bugs (missing await, arity mismatch, unchecked None/error, missing HTTP timeout) WITHOUT running tests, and discovers impacted existing test files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol_name": { "type": "string" },
+                    "file_path": { "type": "string", "default": "" },
+                    "codebase_path": { "type": "string", "default": "" },
+                    "max_depth": { "type": "integer", "default": 4 }
+                },
+                "required": ["symbol_name"]
+            }
         }
     ])
 }
@@ -587,6 +601,22 @@ fn dispatch_tool(
             match pipe.taint_audit(&target, pat) {
                 Ok(s) => s,
                 Err(e) => format!("Taint audit error: {}", e),
+            }
+        }
+        "codebase_rag_trace_flow" => {
+            let sym = args
+                .get("symbol_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let fp = args.get("file_path").and_then(|v| v.as_str());
+            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+            let mut pipe = match pipeline.lock() {
+                Ok(p) => p,
+                Err(e) => return format!("Lock error: {}", e),
+            };
+            match pipe.trace_flow(sym, fp, &target, max_depth) {
+                Ok(s) => s,
+                Err(e) => format!("Trace flow error: {}", e),
             }
         }
         _ => format!("Unknown tool: {}", name),

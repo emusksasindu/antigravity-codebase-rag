@@ -1,6 +1,7 @@
 mod branch_inspector;
 mod chunker;
 mod config;
+mod flow_xray;
 mod git_state;
 mod graph_store;
 mod hybrid;
@@ -124,6 +125,16 @@ enum Commands {
         #[arg(short = 'f', long)]
         file_pattern: Option<String>,
     },
+    /// Run Pre-Test X-Ray End-to-End Flow, Contract & Blast-Radius Simulator
+    TraceFlow {
+        symbol_name: String,
+        #[arg(short = 'f', long)]
+        file_path: Option<String>,
+        #[arg(short, long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        max_depth: usize,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -227,6 +238,17 @@ fn main() -> anyhow::Result<()> {
         Commands::Taint { path, file_pattern } => {
             let mut pipe = CodebaseRagPipeline::default();
             let out = pipe.taint_audit(&path, file_pattern.as_deref())?;
+            println!("{}", out);
+            Ok(())
+        }
+        Commands::TraceFlow {
+            symbol_name,
+            file_path,
+            path,
+            max_depth,
+        } => {
+            let mut pipe = CodebaseRagPipeline::default();
+            let out = pipe.trace_flow(&symbol_name, file_path.as_deref(), &path, max_depth)?;
             println!("{}", out);
             Ok(())
         }
@@ -801,6 +823,90 @@ def run_param_sql(uid):
         assert!(report.contains("repo.py"));
         // Parameterized + int()-sanitized flow must NOT be flagged
         assert!(!report.contains("run_param_sql"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_flow_xray_catches_missing_await_arity_mismatch_sinks_and_tests() {
+        let tmp = std::env::temp_dir().join(format!("ag_rag_xray_{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("ag_rag_xray_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::fs::write(
+            tmp.join("billing.py"),
+            r#"
+async def charge_customer(user_id, amount):
+    return persist_invoice(user_id, amount)
+
+def persist_invoice(user_id, amount):
+    return db.execute("INSERT INTO invoices VALUES (%s, %s)", (user_id, amount))
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tmp.join("api.py"),
+            r#"
+from billing import charge_customer
+
+@app.post("/api/pay")
+def broken_pay_handler(request):
+    # Bug 1: Missing await on async def!
+    # Bug 2: Arity mismatch (passes 1 arg instead of 2)!
+    return charge_customer(request.user_id)
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tmp.join("test_billing.py"),
+            r#"
+from billing import charge_customer
+
+async def test_charge_ok():
+    await charge_customer(1, 50)
+"#,
+        )
+        .unwrap();
+
+        let cfg = RagConfig {
+            global_cache_dir: cache_dir.clone(),
+            ..Default::default()
+        };
+        let mut pipe = CodebaseRagPipeline::new(cfg);
+        pipe.index_codebase(&tmp, true, None, None).unwrap();
+
+        let xray = pipe.trace_flow("charge_customer", None, &tmp, 4).unwrap();
+        assert!(
+            xray.contains("Missing `await`"),
+            "Expected Missing await:\n{}",
+            xray
+        );
+        assert!(
+            xray.contains("Signature / Arity Mismatch"),
+            "Expected Arity mismatch:\n{}",
+            xray
+        );
+        assert!(
+            xray.contains("DB_WRITE"),
+            "Expected DB_WRITE forward sink:\n{}",
+            xray
+        );
+        assert!(
+            xray.contains("[ENTRYPOINT]"),
+            "Expected ENTRYPOINT blast radius:\n{}",
+            xray
+        );
+        assert!(
+            xray.contains("test_billing.py"),
+            "Expected impacted test discovery:\n{}",
+            xray
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&cache_dir);

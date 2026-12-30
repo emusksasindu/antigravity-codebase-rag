@@ -1,6 +1,7 @@
 use crate::branch_inspector::BranchInspector;
 use crate::chunker::SmartCodeChunker;
 use crate::config::RagConfig;
+use crate::flow_xray;
 use crate::git_state::GitHeadState;
 use crate::graph_store::GraphStore;
 use crate::hybrid::HybridSearcher;
@@ -1254,6 +1255,23 @@ impl CodebaseRagPipeline {
         Ok(taint::run_taint_audit(
             &filtered,
             &self.graph,
+            self.config.inline_char_budget,
+        ))
+    }
+
+    pub fn trace_flow(
+        &mut self,
+        symbol_name: &str,
+        file_path: Option<&str>,
+        codebase_dir: &Path,
+        max_depth: usize,
+    ) -> anyhow::Result<String> {
+        self.ensure_ready_and_synced(codebase_dir)?;
+        Ok(flow_xray::run_flow_xray(
+            &self.graph,
+            symbol_name,
+            file_path,
+            max_depth,
             self.config.inline_char_budget,
         ))
     }

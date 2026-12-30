@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-codebase-rag"
-version = "3.3.0"
+version = "3.4.0"
 edition = "2021"
 description = "Ultra-fast Pure-Rust AST (tree-sitter) + BM25 + Call-Graph + Model2Vec Semantic + SonarQube Quality/Security/Duplication/Hotspots + OSV.dev CVE Audit MCP Server"
 license = "MIT"
